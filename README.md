@@ -259,6 +259,8 @@ You have 3 Codex accounts in a pool. Account A has 80% of its 5-hour window left
 
 Uses the same built-in quota checkers as `/subs limits` (currently Codex and Google providers).
 
+A quota-first pool also balances new sessions. When a fresh session starts on a member of the pool, multi-pass reads every member's usage in the background and, as the first turn starts, moves the session to the member with the most left in its tightest window, so the accounts drain together instead of one after another. The session then stays there until a rate limit triggers failover: switching later would throw away the prompt cache, which belongs to one account. Readings are shared between pi processes through `~/.pi/agent/multi-pass-quota-cache.json` for 5 minutes, and the first turn waits at most 4 seconds for them. Sessions that already have messages, such as resumed and forked ones, keep their model.
+
 ```json
 {
   "name": "codex-pool",
