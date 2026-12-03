@@ -1121,6 +1121,102 @@ async function runQuotaChecks(
 		.sort(compareQuotaResults);
 }
 
+// ==========================================================================
+// Session-start balancing for quota-first pools
+// ==========================================================================
+
+/** How long one usage reading of an account serves new sessions, in every pi process. */
+const BALANCE_QUOTA_TTL_MS = 5 * 60_000;
+/** How long a session's first turn waits for the reading before starting where it is. */
+const BALANCE_QUOTA_TIMEOUT_MS = 4_000;
+
+interface BalanceReading {
+	kind: QuotaStatusKind;
+	/** Percent left in the account's tightest window. */
+	score: number;
+	at: number;
+}
+
+function balanceCachePath(): string {
+	return join(getAgentDir(), "multi-pass-quota-cache.json");
+}
+
+function readBalanceCacheFile(): Record<string, BalanceReading> {
+	try {
+		const stored = JSON.parse(readFileSync(balanceCachePath(), "utf-8")) as { readings?: Record<string, BalanceReading> };
+		return stored.readings ?? {};
+	} catch {
+		return {};
+	}
+}
+
+/** Readings of every member taken within the TTL, or undefined when any is missing or old. */
+function readBalanceCache(members: string[], now: number): Map<string, BalanceReading> | undefined {
+	const stored = readBalanceCacheFile();
+	const readings = new Map<string, BalanceReading>();
+	for (const member of members) {
+		const reading = stored[member];
+		if (!reading || typeof reading.at !== "number" || now - reading.at > BALANCE_QUOTA_TTL_MS || reading.at > now) {
+			return undefined;
+		}
+		readings.set(member, reading);
+	}
+	return readings;
+}
+
+function writeBalanceCache(readings: Map<string, BalanceReading>): void {
+	const path = balanceCachePath();
+	const stored = readBalanceCacheFile();
+	for (const [member, reading] of readings) stored[member] = reading;
+	const temporaryPath = `${path}.tmp-${process.pid}-${Date.now()}`;
+	try {
+		writeFileSync(temporaryPath, JSON.stringify({ readings: stored }), { mode: 0o600 });
+		renameSync(temporaryPath, path);
+	} catch {
+		try {
+			unlinkSync(temporaryPath);
+		} catch {}
+	}
+}
+
+/** The member a new session should start on: the one with the most left in its tightest window.
+ * The current member wins ties, and members without a reading never win. */
+function pickBalancedMember(current: string, readings: Map<string, { kind: QuotaStatusKind; score: number }>): string {
+	const usable = (reading?: { kind: QuotaStatusKind }) =>
+		reading !== undefined && reading.kind !== "error" && reading.kind !== "missing-auth";
+	let best = current;
+	for (const [member, reading] of readings) {
+		const held = readings.get(best);
+		if (usable(reading) && (!usable(held) || reading.score > held!.score)) best = member;
+	}
+	return best;
+}
+
+async function fetchBalanceReadings(
+	ctx: ExtensionContext,
+	members: string[],
+): Promise<Map<string, BalanceReading>> {
+	const accounts: QuotaAccount[] = await Promise.all(members.map(async (providerName) => {
+		// Request-time auth renews an expired token, and an idle account's stored one usually is.
+		const access = await ctx.modelRegistry.getApiKeyForProvider(providerName);
+		const stored = getAuthStorage(ctx).get(providerName);
+		return {
+			providerName,
+			baseProvider: getBaseProvider(providerName) || providerName,
+			displayName: providerName,
+			auth: stored && access ? { ...stored, access } : stored,
+		};
+	}));
+	const results = await runQuotaChecks(accounts, AbortSignal.timeout(BALANCE_QUOTA_TIMEOUT_MS));
+	const at = Date.now();
+	const readings = new Map(results.map((result) => [
+		result.account.providerName,
+		{ kind: result.kind, score: result.score, at },
+	]));
+	writeBalanceCache(readings);
+	return readings;
+}
+
 async function loadQuotaResults(
 	ctx: ExtensionCommandContext,
 	accounts: QuotaAccount[],
@@ -7749,6 +7845,62 @@ export default function multiSub(pi: ExtensionAPI) {
 		return false;
 	};
 
+	// A fresh session's first turn runs on the quota-first pool member with the most quota left,
+	// so the pool's accounts drain together instead of one after another. Later turns stay put:
+	// a switch would throw away the prompt cache, which belongs to one account. Usage is read in
+	// the background from session start; the switch itself happens as the first turn starts.
+	const balanceCandidates = (ctx: ExtensionContext): { pool: PoolConfig; members: string[] } | undefined => {
+		if (!ctx.model) return undefined;
+		const pool = poolManager.getPoolForProvider(ctx.model.provider);
+		if (!pool?.enabled || pool.strategy !== "quota-first") return undefined;
+		if (!PROVIDER_QUOTA_CHECKERS.some((checker) => checker.baseProvider === pool.baseProvider)) return undefined;
+		const allowed = loadEffectiveConfig(ctx.cwd).allowedProviderNames;
+		const members = poolManager
+			.getAvailableMembers(pool, getAuthStorage(ctx))
+			.filter((member) => !allowed || allowed.includes(member));
+		if (members.length < 2 || !members.includes(ctx.model.provider)) return undefined;
+		return { pool, members };
+	};
+
+	const readBalancedMember = async (ctx: ExtensionContext): Promise<{ from: string; to: string } | undefined> => {
+		const from = ctx.model?.provider;
+		const candidates = balanceCandidates(ctx);
+		if (!from || !candidates) return undefined;
+		const readings = readBalanceCache(candidates.members, Date.now())
+			?? await fetchBalanceReadings(ctx, candidates.members);
+		return { from, to: pickBalancedMember(from, readings) };
+	};
+
+	let pendingBalance: Promise<{ from: string; to: string } | undefined> | undefined;
+
+	const switchToBalancedMember = async (ctx: ExtensionContext): Promise<void> => {
+		const balance = pendingBalance;
+		pendingBalance = undefined;
+		if (!balance) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const pick = await Promise.race([
+			balance,
+			new Promise<undefined>((resolve) => {
+				timer = setTimeout(() => resolve(undefined), BALANCE_QUOTA_TIMEOUT_MS);
+			}),
+		]);
+		clearTimeout(timer);
+		// Someone chose another model since the reading began; their choice stands.
+		if (!pick || pick.to === pick.from || !ctx.model || ctx.model.provider !== pick.from) return;
+		// Checked again because the config may have changed while usage was read.
+		const candidates = balanceCandidates(ctx);
+		if (!candidates?.members.includes(pick.to)) return;
+		const next = ctx.modelRegistry.find(pick.to, ctx.model.id);
+		if (!next) return;
+		try {
+			if (await pi.setModel(next)) {
+				ctx.ui.notify(`[pool:${candidates.pool.name}] starting on ${pick.to}, which has the most quota left`, "info");
+			}
+		} catch {
+			// The session stays where it started.
+		}
+	};
+
 	// On session start, reload pools with project-level config
 	pi.on("session_start", async (_event, ctx) => {
 		const effective = loadEffectiveConfig(ctx.cwd);
@@ -7783,6 +7935,10 @@ export default function multiSub(pi: ExtensionAPI) {
 		applyModelIntercept(ctx, pi, persisted.interceptModel === true);
 
 		await enforceProjectRestriction(ctx, "session");
+
+		// Only a conversation without messages balances: resumed and forked ones keep their model.
+		const fresh = !ctx.sessionManager.getEntries().some((entry) => entry.type === "message");
+		pendingBalance = fresh ? readBalancedMember(ctx).catch(() => undefined) : undefined;
 	});
 
 	pi.on("model_select", async (_event, ctx) => {
@@ -7802,6 +7958,7 @@ export default function multiSub(pi: ExtensionAPI) {
 
 	// Listen for user input to track last prompt
 	pi.on("before_agent_start", async (event, ctx) => {
+		await switchToBalancedMember(ctx);
 		lastUserPrompt = event.prompt;
 		poolManager.startTurn(event.prompt, ctx.model);
 	});
