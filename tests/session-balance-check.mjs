@@ -51,6 +51,9 @@ assert.equal(pickBalancedMember("a", new Map()), "a");
   assert.deepEqual([...read(["a", "b"], now).keys()], ["a", "b"]);
   assert.equal(read(["a", "c"], now), undefined);
   assert.equal(read(["a", "missing"], now), undefined);
+  assert.equal(makeReadBalanceCache({ a: { kind: "error", score: 0, at: now } })(["a"], now), undefined);
+  assert.equal(makeReadBalanceCache({ a: { kind: "missing-auth", score: 0, at: now } })(["a"], now), undefined);
+  assert.equal(makeReadBalanceCache({ a: { kind: "ready", score: NaN, at: now } })(["a"], now), undefined);
   // A reading from the future (a clock that moved back) is not trusted.
   assert.equal(makeReadBalanceCache({ a: { ...fresh, at: now + 1 } })(["a"], now), undefined);
 }

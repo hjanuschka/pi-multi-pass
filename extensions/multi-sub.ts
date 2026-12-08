@@ -1156,7 +1156,9 @@ function readBalanceCache(members: string[], now: number): Map<string, BalanceRe
 	const readings = new Map<string, BalanceReading>();
 	for (const member of members) {
 		const reading = stored[member];
-		if (!reading || typeof reading.at !== "number" || now - reading.at > BALANCE_QUOTA_TTL_MS || reading.at > now) {
+		if (!reading || reading.kind === "error" || reading.kind === "missing-auth"
+			|| !Number.isFinite(reading.score) || typeof reading.at !== "number"
+			|| now - reading.at > BALANCE_QUOTA_TTL_MS || reading.at > now) {
 			return undefined;
 		}
 		readings.set(member, reading);
@@ -1213,7 +1215,8 @@ async function fetchBalanceReadings(
 		result.account.providerName,
 		{ kind: result.kind, score: result.score, at },
 	]));
-	writeBalanceCache(readings);
+	writeBalanceCache(new Map([...readings].filter(([, reading]) =>
+		reading.kind !== "error" && reading.kind !== "missing-auth")));
 	return readings;
 }
 
