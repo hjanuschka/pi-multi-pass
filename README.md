@@ -259,6 +259,8 @@ You have 3 Codex accounts in a pool. Account A has 80% of its 5-hour window left
 
 Uses the same built-in quota checkers as `/subs limits` (currently Codex and Google providers).
 
+A quota-first pool also balances new sessions. When a fresh session starts on a member of the pool, multi-pass reads every member's usage in the background and, as the first turn starts, moves the session to the member with the most left in its tightest window, so the accounts drain together instead of one after another. The session then stays there until a rate limit triggers failover: switching later would throw away the prompt cache, which belongs to one account. Successful readings are cached in `~/.pi/agent/multi-pass-quota-cache.json` for up to 5 minutes and can be reused by other pi processes; failed readings are retried on the next new session. The first turn waits at most 4 seconds for readings. Sessions that already have messages, such as resumed and forked ones, keep their model.
+
 ```json
 {
   "name": "codex-pool",
@@ -443,7 +445,7 @@ Currently implemented:
 
 Google quota is not a single flat subscription bucket, so the details view shows one line per returned Gemini family or Antigravity model with its remaining headroom and reset time.
 
-`/subs limits` is an on-demand snapshot. It helps you see which account looks healthiest right now. Automatic switching still happens when the active provider returns a rate-limit-style runtime error and that provider belongs to an enabled pool or chain.
+`/subs limits` is an on-demand snapshot. It helps you see which account looks healthiest right now. A fresh session in a quota-first pool can switch before its first turn; other automatic switching happens when the active provider returns a rate-limit-style runtime error and belongs to an enabled pool or chain.
 
 When a pool uses the `quota-first` strategy, the same quota checkers are used automatically during failover to pick the healthiest member instead of just round-robin.
 
