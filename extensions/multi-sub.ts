@@ -31,6 +31,7 @@
  *   - github-copilot     (GitHub Copilot)
  *   - google-gemini-cli  (Google Cloud Code Assist)
  *   - google-antigravity (Antigravity)
+ *   - google-ai-ultra    (Google AI Ultra plan)
  *   - minimax             (MiniMax global API key)
  *   - minimax-cn          (MiniMax China API key)
  */
@@ -344,6 +345,16 @@ const PROVIDER_TEMPLATES: Record<string, ProviderTemplate> = {
 		usesCallbackServer: true,
 		buildOAuth(index: number) {
 			return flowBackedOAuth("google-antigravity", `Antigravity #${index}`, {
+				usesCallbackServer: true,
+			});
+		},
+	},
+
+	"google-ai-ultra": {
+		displayName: "Google AI Ultra plan",
+		usesCallbackServer: true,
+		buildOAuth(index: number) {
+			return flowBackedOAuth("google-ai-ultra", `Google AI Ultra #${index}`, {
 				usesCallbackServer: true,
 			});
 		},
@@ -7413,6 +7424,7 @@ const STATUS_BAR_GLYPHS: Record<string, string> = {
 	"github-copilot": "\u25c9",
 	"google-gemini-cli": "\u2726",
 	"google-antigravity": "\u25b2",
+	"google-ai-ultra": "\u2727",
 	minimax: "\u25c6",
 	"minimax-cn": "\u25c6",
 };
@@ -7424,6 +7436,7 @@ const STATUS_BAR_SHORT_NAMES: Record<string, string> = {
 	"github-copilot": "copilot",
 	"google-gemini-cli": "gemini",
 	"google-antigravity": "agrav",
+	"google-ai-ultra": "ultra",
 	minimax: "minimax",
 	"minimax-cn": "minimax-cn",
 };

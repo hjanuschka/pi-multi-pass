@@ -1,7 +1,7 @@
 {
   "name": "pi-multi-pass",
   "version": "1.15.0",
-  "description": "Multi-subscription extension for pi -- use multiple OAuth accounts per provider (Anthropic, Codex, Copilot, Gemini, Antigravity)",
+  "description": "Multi-subscription extension for pi -- use multiple OAuth accounts per provider (Anthropic, Codex, Copilot, Gemini, Antigravity, Google AI Ultra)",
   "keywords": [
     "pi-package",
     "pi-extension",

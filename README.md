@@ -430,6 +430,7 @@ Presets work with pools: if an entry's provider belongs to a pool, rate-limit fa
 | `github-copilot` | GitHub Copilot |
 | `google-gemini-cli` | Google Cloud Code Assist |
 | `google-antigravity` | Antigravity |
+| `google-ai-ultra` | Google AI Ultra plan (pi >= 1.9.0) |
 
 ## Built-in limits support
 
