@@ -49,11 +49,11 @@ pi install git:github.com/hjanuschka/pi-multi-pass
 ### MiniMax model choices
 
 `/subs model`, new pool-chain entries, and new preset entries list
-`MiniMax-M3.1-Flash` first, then `MiniMax-M3`, and leave the older catalog text
+`MiniMax-M3.1-Flash` first, followed by `MiniMax-M4` and `MiniMax-M3`, and leave the older catalog text
 models out. Nothing is unregistered: saved chains, presets, explicit switches
 and the current selection keep the complete catalog, and anything you declare in
 `models.json` or another extension re-registers is never hidden. A host catalog
-without M3 or M3.1-Flash keeps every text model it has.
+without any of these three models keeps every text model it has.
 
 pi's native `/model` picker is untouched, so with `/subs intercept-model` off you
 can still reach the older models there.
