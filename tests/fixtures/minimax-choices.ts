@@ -22,7 +22,8 @@ export default function (pi) {
 		};
 		// Fixture metadata stands in for the host's remote catalog, not a new
 		// production catalog (including the fixture-only cache-write value).
-		overlays[provider] = { models: [flash, { ...m3, name: "Remote M3", contextWindow: 1_000_000 }] };
+		const m4 = builtin.find((model) => model.id === "MiniMax-M4") ?? { ...m3, id: "MiniMax-M4", name: "MiniMax-M4" };
+		overlays[provider] = { models: [flash, m4, { ...m3, name: "Remote M3", contextWindow: 1_000_000 }] };
 		const merged = mergeCatalog(builtin, overlays[provider].models);
 		assert.equal(merged.find((item) => item.model.id === m3.id)?.origin, "remote");
 		assert.equal(merged.find((item) => item.model.id === "MiniMax-M2.7")?.origin, "builtin");
@@ -118,7 +119,7 @@ export default function (pi) {
 			};
 			let choices = await picker();
 			const global = choices.filter((line) => line.includes("(Global) #2"));
-			assert.deepEqual(global.map((line) => line.split(" -- ")[0]), ["MiniMax-M3.1-Flash", "MiniMax-M3"]);
+			assert.deepEqual(global.map((line) => line.split(" -- ")[0]), ["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"]);
 			assert.ok(choices.some((line) => line.startsWith("MiniMax-M2.7 --") && line.includes("(China) #3")), "same-ID models.json override must remain visible");
 			choices = await picker(registry.find("minimax-2", "MiniMax-M2.7"));
 			assert.ok(choices[0].startsWith("MiniMax-M2.7 --"), "current legacy selection must remain visible");
@@ -136,7 +137,7 @@ export default function (pi) {
 					presetModels = options;
 				},
 			} });
-			assert.deepEqual(presetModels, ["MiniMax-M3.1-Flash", "MiniMax-M3"]);
+			assert.deepEqual(presetModels, ["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"]);
 			let poolModels;
 			await run("pool", "chain create", { ui: { ...quiet,
 				async input() { return "new-chain"; },
@@ -147,18 +148,19 @@ export default function (pi) {
 				},
 				async confirm() { return true; },
 			} });
-			assert.deepEqual(poolModels, ["MiniMax-M3.1-Flash", "MiniMax-M3"]);
+			assert.deepEqual(poolModels, ["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"]);
 			const saved = JSON.parse(readFileSync(join(getAgentDir(), "multi-pass.json"), "utf8"));
 			assert.equal(saved.chains.find((chain) => chain.name === "legacy").entries[0].model, "MiniMax-M2.7");
 			assert.equal(saved.chains.find((chain) => chain.name === "new-chain").entries[0].model, "MiniMax-M3.1-Flash");
 			let chainStatus;
 			await run("pool", "chain status", { ui: { ...quiet, async select(_title, options) { chainStatus = options.join("\n"); } } });
 			assert.doesNotMatch(chainStatus, /invalid model.*MiniMax-M2\.7/);
-			// Missing Flash in an older host catalog is not permission to invent its metadata.
+			// With the remote overlay removed, only choices supplied by this Pi version remain.
 			writeFileSync(join(getAgentDir(), "models-store.json"), "{}");
 			await registry.refresh({ allowNetwork: false, providers: ["minimax-2", "minimax-cn-2"] });
 			await run("subs", "switch minimax-2");
-			assert.equal(selected.id, "MiniMax-M3");
+			const builtinIds = new Set(getBuiltinModels("minimax").map((model) => model.id));
+			assert.equal(selected.id, ["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"].find((id) => builtinIds.has(id)));
 			// A host extension can replace a registered model with byte-identical
 			// metadata. The registration layer, not a flattened tag, establishes intent.
 			const existing = registry.getRegisteredProviderConfig("minimax-2");
