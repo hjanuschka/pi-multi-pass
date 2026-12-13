@@ -2925,7 +2925,10 @@ function cloneModels(originalProvider: string, index: number, entry?: SubEntry) 
 		reasoning: m.reasoning,
 		thinkingLevelMap: m.thinkingLevelMap ? { ...m.thinkingLevelMap } : undefined,
 		input: m.input as ("text" | "image")[],
+		inputLimits: m.inputLimits,
 		cost: { ...m.cost },
+		// Pi only warms prompt caches for models that declare a cache lifetime
+		promptCache: m.promptCache ? { ...m.promptCache } : undefined,
 		contextWindow: m.contextWindow,
 		maxTokens: m.maxTokens,
 		headers: m.headers ? { ...m.headers } : undefined,
