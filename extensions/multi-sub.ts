@@ -2925,7 +2925,9 @@ function cloneModels(originalProvider: string, index: number, entry?: SubEntry) 
 		reasoning: m.reasoning,
 		thinkingLevelMap: m.thinkingLevelMap ? { ...m.thinkingLevelMap } : undefined,
 		input: m.input as ("text" | "image")[],
+		inputLimits: m.inputLimits,
 		cost: { ...m.cost },
+		promptCache: m.promptCache ? { ...m.promptCache } : undefined,
 		contextWindow: m.contextWindow,
 		maxTokens: m.maxTokens,
 		headers: m.headers ? { ...m.headers } : undefined,
@@ -7975,6 +7977,7 @@ export default function multiSub(pi: ExtensionAPI) {
 	// Listen for user input to track last prompt
 	pi.on("before_agent_start", async (event, ctx) => {
 		await switchToBalancedMember(ctx);
+		if (event.messageType !== "user") return;
 		lastUserPrompt = event.prompt;
 		poolManager.startTurn(event.prompt, ctx.model);
 	});

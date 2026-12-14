@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@earendil-works/pi-ai";
 
-export const MINIMAX_TEXT_CHOICES = ["MiniMax-M3.1-Flash", "MiniMax-M3"] as const;
+export const MINIMAX_TEXT_CHOICES = ["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"] as const;
 
 export function minimaxBase(provider: string): string | undefined {
 	const base = provider.replace(/-\d+$/, "");
