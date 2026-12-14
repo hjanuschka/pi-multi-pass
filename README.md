@@ -36,7 +36,8 @@ pi install git:github.com/hjanuschka/pi-multi-pass
 - **Built-in limits checks**: Inspect subscription headroom across accounts with `/subs limits` (Anthropic, Codex, Google)
 - **Experimental offline OAuth sharing**: Copy one selected account using QR frames or a single copy/paste export string (no network required)
 - **Opt-in token keeper**: One OAuth refresh per machine instead of one per pi process, so parallel sessions cannot burn each other's rotating refresh tokens (`/subs keeper`)
-- **Smarter retries**: Preserve failover progress across internal replay retries
+- **Smarter retries**: Preserve failover progress across internal replay retries;
+  custom-message turns do not set a user prompt for retry
 - **Project affinity**: Restrict which subs/pools/chains are used per project
 - **TUI management**: `/subs`, `/pool`, and `/mp-preset` commands -- no config files needed
 - **Labels**: Tag subscriptions (e.g. "work", "personal")
@@ -44,16 +45,19 @@ pi install git:github.com/hjanuschka/pi-multi-pass
   merged model catalog (static builtin + pi.dev remote overlay from
   `models-store.json`) on every model refresh, so newly catalogued models
   (e.g. `gpt-6-astra` for Codex) reach extra accounts without a
-  pi-multi-pass release
+  pi-multi-pass release. Startup model copies also retain `promptCache`
+  lifetimes and `inputLimits`, so restored sessions can warm their prompt
+  caches and preserve input constraints.
 
 ### MiniMax model choices
 
 `/subs model`, new pool-chain entries, and new preset entries list
-`MiniMax-M3.1-Flash` first, followed by `MiniMax-M4` and `MiniMax-M3`, and leave the older catalog text
-models out. Nothing is unregistered: saved chains, presets, explicit switches
-and the current selection keep the complete catalog, and anything you declare in
-`models.json` or another extension re-registers is never hidden. A host catalog
-without any of these three models keeps every text model it has.
+`MiniMax-M3.1-Flash` first, followed by `MiniMax-M4` and `MiniMax-M3`,
+and leave the older catalog text models out. Nothing is unregistered: saved
+chains, presets, explicit switches and the current selection keep the complete
+catalog, and anything you declare in `models.json` or another extension
+re-registers is never hidden. A host catalog without any of these three models
+keeps every text model it has.
 
 pi's native `/model` picker is untouched, so with `/subs intercept-model` off you
 can still reach the older models there.

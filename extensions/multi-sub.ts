@@ -2927,7 +2927,6 @@ function cloneModels(originalProvider: string, index: number, entry?: SubEntry) 
 		input: m.input as ("text" | "image")[],
 		inputLimits: m.inputLimits,
 		cost: { ...m.cost },
-		// Pi only warms prompt caches for models that declare a cache lifetime
 		promptCache: m.promptCache ? { ...m.promptCache } : undefined,
 		contextWindow: m.contextWindow,
 		maxTokens: m.maxTokens,
@@ -7978,6 +7977,7 @@ export default function multiSub(pi: ExtensionAPI) {
 	// Listen for user input to track last prompt
 	pi.on("before_agent_start", async (event, ctx) => {
 		await switchToBalancedMember(ctx);
+		if (event.messageType !== "user") return;
 		lastUserPrompt = event.prompt;
 		poolManager.startTurn(event.prompt, ctx.model);
 	});

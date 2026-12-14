@@ -155,7 +155,6 @@ export default function (pi) {
 			let chainStatus;
 			await run("pool", "chain status", { ui: { ...quiet, async select(_title, options) { chainStatus = options.join("\n"); } } });
 			assert.doesNotMatch(chainStatus, /invalid model.*MiniMax-M2\.7/);
-			// With the remote overlay removed, only choices supplied by this Pi version remain.
 			writeFileSync(join(getAgentDir(), "models-store.json"), "{}");
 			await registry.refresh({ allowNetwork: false, providers: ["minimax-2", "minimax-cn-2"] });
 			await run("subs", "switch minimax-2");

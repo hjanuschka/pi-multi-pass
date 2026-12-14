@@ -15,6 +15,9 @@ assert.deepEqual(ordinaryModelChoices(all, (candidate) => catalog.includes(candi
 	["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3", "speech-02-hd", "MiniMax-M2.7", "my-model"]);
 assert.ok(ordinaryModelChoices(all, () => true, legacy).includes(legacy));
 assert.ok(ordinaryModelChoices([legacy], () => false).includes(legacy));
+assert.deepEqual(ordinaryModelChoices([legacy, m4], () => true).map((m) => m.id), ["MiniMax-M4"]);
+assert.deepEqual(ordinaryModelChoices([legacy, m4], () => false).map((m) => m.id), ["MiniMax-M4", "MiniMax-M2.7"]);
+assert.deepEqual(ordinaryModelChoices([legacy, m3], () => true).map((m) => m.id), ["MiniMax-M3"]);
 // A host catalog without any preferred model has nothing to prefer.
 assert.deepEqual(ordinaryModelChoices([legacy, model("MiniMax-M2.5")], () => true).map((m) => m.id),
 	["MiniMax-M2.7", "MiniMax-M2.5"]);
