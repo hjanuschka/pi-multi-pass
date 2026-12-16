@@ -68,7 +68,7 @@ can still reach the older models there.
 /subs add              Pick a provider, add a subscription
 /login                 Authenticate the new subscription
 /subs switch           Manually switch to another subscription/provider
-/subs limits           Check built-in quota support (Anthropic + Codex + Google)
+/subs limits           Check quota (Claude Code, Anthropic, Codex, Google)
 /pool create           Group subs into a rotation pool (with strategy selection)
 /pool chain create     Build an ordered fallback chain across pools
 /pool trace start      Start recording routing decisions for this session
@@ -91,7 +91,7 @@ When one account hits a rate limit during an assistant turn, multi-pass automati
 /subs switch       Manually switch to a subscription/provider now
 /subs list         List subscriptions with auth status; select one for quick actions
 /subs status       Detailed status (token expiry, pool membership)
-/subs limits       Check built-in quota/usage support (Anthropic + Codex + Google)
+/subs limits       Check quota (Claude Code, Anthropic, Codex, Google)
 /subs share        Show offline QR frames or a full copyable export string (experimental)
 /subs receive      Paste the full string or frame URIs into another pi
 /subs keeper       Toggle the shared OAuth token keeper (off by default)
@@ -261,7 +261,7 @@ All strategies fall back to round-robin when their specific data is unavailable.
 
 You have 3 Codex accounts in a pool. Account A has 80% of its 5-hour window left, account B has 20%, account C has 60%. On failover, `quota-first` picks account A first instead of just the next one in rotation order.
 
-Uses the same built-in quota checkers as `/subs limits` (currently Codex and Google providers).
+Uses the same built-in quota checkers as `/subs limits`. Claude Code profiles balance on the first Claude Code turn, as described below.
 
 A quota-first pool also balances new sessions. When a fresh session starts on a member of the pool, multi-pass reads every member's usage in the background and, as the first turn starts, moves the session to the member with the most left in its tightest window, so the accounts drain together instead of one after another. The session then stays there until a rate limit triggers failover: switching later would throw away the prompt cache, which belongs to one account. Successful readings are cached in `~/.pi/agent/multi-pass-quota-cache.json` for up to 5 minutes and can be reused by other pi processes; failed readings are retried on the next new session. The first turn waits at most 4 seconds for readings. Sessions that already have messages, such as resumed and forked ones, keep their model.
 
@@ -424,6 +424,21 @@ Presets are stored in `~/.pi/agent/multi-pass.json`:
 
 Presets work with pools: if an entry's provider belongs to a pool, rate-limit failover still rotates within that pool before trying the next preset entry.
 
+## Claude Code profiles (external)
+
+With [pi-claude-code](https://github.com/earendil-works/pi-claude-code) installed, Multi-pass discovers available `claude-code` providers that Pi identifies as subscription logins. Named profiles require a version of that extension that registers them. The original, single-login extension exposes only `claude-code`.
+
+- Sign in with the official Claude CLI for each configuration directory. Use the Claude Code extension to register profiles; **do not** add them with `/subs add anthropic`. That creates a separate direct OAuth login.
+- Use `/subs list` or `/subs switch claude-code-work` to select an available profile. Use the exact provider IDs in project `allowedSubs` lists.
+- To opt into failover, choose **Claude Code (CLI profiles)** in `/pool create`. Only group accounts authorized to see the same project: switching in Pi can send conversation history and tool results to the next account.
+- `/subs limits` and `quota-first` use the CLI's experimental `get_usage` control request (tested with Claude Code 2.1.347). This sends no model prompt. Older CLI builds may not support it.
+
+With `quota-first`, select any member's model to enter the pool. At the session's **first Claude Code turn**, even after using a different provider, Multi-pass compares the permitted profiles that offer that model. It maximizes the remaining percentage in the tightest shared or matching model-specific window. Ties keep your selection. If no reading is usable or the four-second wait expires, the selected account stays in place. Successful scores are cached for up to five minutes, not beyond the earliest reset or across model IDs.
+
+Use `/subs switch <provider>` to choose an account explicitly instead. Subsequent turns and sessions resumed with Claude Code replies don't rebalance. Rate-limit failover still applies. The first turn can send prior history to the winning account, so restrict projects with `allowedSubs` before using this strategy.
+
+Claude Code handles sign-in and token renewal. Multi-pass does not import, refresh, share or revoke CLI credentials. The bridge reports usage-credit billing errors, and Multi-pass will not retry them on another profile. This is not a spending cap: [Anthropic can bill third-party usage separately](https://support.claude.com/en/articles/13189465), and a charge may already have occurred. Disable usage credits on each account if you want to avoid extra charges.
+
 ## Supported providers
 
 | Provider key | Service |
@@ -450,7 +465,7 @@ Currently implemented:
 
 Google quota is not a single flat subscription bucket, so the details view shows one line per returned Gemini family or Antigravity model with its remaining headroom and reset time.
 
-`/subs limits` is an on-demand snapshot. It helps you see which account looks healthiest right now. A fresh session in a quota-first pool can switch before its first turn; other automatic switching happens when the active provider returns a rate-limit-style runtime error and belongs to an enabled pool or chain.
+`/subs limits` is an on-demand snapshot. It helps you see which account looks healthiest right now. A quota-first pool can switch before its first turn (the first Claude Code turn for CLI profiles); other automatic switching happens when the active provider returns a rate-limit-style runtime error and belongs to an enabled pool or chain.
 
 When a pool uses the `quota-first` strategy, the same quota checkers are used automatically during failover to pick the healthiest member instead of just round-robin.
 
