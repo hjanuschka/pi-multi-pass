@@ -373,6 +373,18 @@ const PROVIDER_TEMPLATES: Record<string, ProviderTemplate> = {
 
 const SUPPORTED_PROVIDERS = Object.keys(PROVIDER_TEMPLATES);
 
+// These providers belong to pi-claude-code, not our OAuth templates or credential store.
+function claudeCodeModels(ctx: ExtensionContext) {
+	return ctx.modelRegistry.getAvailable().filter((model) =>
+		model.api === "claude-code-stream-json" &&
+		/^claude-code(?:-[a-z0-9][a-z0-9_-]*)?$/.test(model.provider) &&
+		ctx.modelRegistry.isUsingOAuth(model));
+}
+
+function claudeCodeProfiles(ctx: ExtensionContext): string[] {
+	return [...new Set(claudeCodeModels(ctx).map((model) => model.provider))];
+}
+
 // ==========================================================================
 // Built-in quota checking
 // ==========================================================================
@@ -2736,13 +2748,14 @@ function getProjectScopedProviderNames(
 		providerNames.push(providerName);
 	};
 
+	const profiles = claudeCodeProfiles(ctx);
 	if (effective.allowedProviderNames && effective.allowedProviderNames.length > 0) {
 		for (const providerName of effective.allowedProviderNames) {
 			const isExtraSubscription = effective.subscriptions.some(
 				(entry) => subProviderName(entry) === providerName,
 			);
 			const isSupportedBaseProvider = SUPPORTED_PROVIDERS.includes(providerName);
-			if (!isExtraSubscription && !isSupportedBaseProvider) continue;
+			if (!isExtraSubscription && !isSupportedBaseProvider && !profiles.includes(providerName)) continue;
 			push(providerName);
 		}
 		return providerNames;
@@ -2753,6 +2766,7 @@ function getProjectScopedProviderNames(
 			push(providerName);
 		}
 	}
+	for (const profile of profiles) push(profile);
 	for (const entry of effective.subscriptions) {
 		push(subProviderName(entry));
 	}
@@ -2772,6 +2786,9 @@ function findSelectableModelForProvider(
 		if (preferred) {
 			return preferred as Model<Api>;
 		}
+	}
+	if (providerName.startsWith("claude-code")) {
+		return claudeCodeModels(ctx).find((model) => model.provider === providerName);
 	}
 	const baseProvider = getBaseProvider(providerName);
 	if (!baseProvider) {
@@ -3099,6 +3116,8 @@ const TERMINAL_OAUTH_REFRESH_PATTERNS = [
 const providersRequiringReauthentication = new Set<string>();
 
 function isRateLimitError(errorMessage: string): boolean {
+	// An overage stop can include "(rate limit status ...)" but must never trigger a retry.
+	if (/Claude Code billing:/i.test(errorMessage)) return false;
 	return RATE_LIMIT_PATTERNS.some((p) => p.test(errorMessage));
 }
 
@@ -3524,6 +3543,8 @@ class PoolManager {
 				candidate,
 				authStorage,
 				this.isMemberExhausted(pool, candidate),
+				ctx,
+				currentModel.id,
 			);
 			if (skip) {
 				skips.push(skip);
@@ -3590,6 +3611,8 @@ class PoolManager {
 					member,
 					authStorage,
 					this.isMemberExhausted(targetPool, member),
+					ctx,
+					entry.model,
 				);
 				if (memberSkip) {
 					skips.push({
@@ -3730,6 +3753,7 @@ class PoolManager {
 		if (poolCandidates.length < 2 && strategy !== "custom") return;
 
 		if (strategy === "quota-first") {
+			if (pool.baseProvider === "claude-code") return;
 			try {
 				const best = await this.getQuotaBestMember(
 					pool,
@@ -4070,39 +4094,11 @@ function getSwitchableProviderOptions(
 			"base provider",
 		);
 	}
+	for (const profile of claudeCodeProfiles(ctx)) push(profile, profile, "managed by Claude Code");
 	for (const entry of allSubs) {
 		push(subProviderName(entry), subDisplayName(entry), "extra subscription");
 	}
 	return options;
-}
-
-function resolveSwitchTargetModel(
-	ctx: ExtensionContext | ExtensionCommandContext,
-	providerName: string,
-	preferredModelId?: string,
-): Model<Api> | undefined {
-	if (!getAuthStorage(ctx).hasAuth(providerName)) {
-		return undefined;
-	}
-	if (preferredModelId) {
-		const preferred = ctx.modelRegistry.find(providerName, preferredModelId);
-		if (preferred) {
-			return preferred as Model<Api>;
-		}
-	}
-	const baseProvider = getBaseProvider(providerName);
-	if (!baseProvider) {
-		return undefined;
-	}
-	for (const baseModel of minimaxBase(providerName)
-		? providerModelChoices(ctx, providerName)
-		: getModels(baseProvider as any) as Model<Api>[]) {
-		const candidate = ctx.modelRegistry.find(providerName, baseModel.id);
-		if (candidate) {
-			return candidate as Model<Api>;
-		}
-	}
-	return undefined;
 }
 
 interface ModelPickerItem {
@@ -4361,7 +4357,7 @@ async function handleSubsSwitch(
 		return;
 	}
 
-	const nextModel = resolveSwitchTargetModel(ctx, selected.providerName, ctx.model?.id);
+	const nextModel = findSelectableModelForProvider(ctx, selected.providerName, ctx.model?.id);
 	if (!nextModel) {
 		ctx.ui.notify(`No selectable models found for ${selected.label}.`, "error");
 		return;
@@ -4769,7 +4765,20 @@ async function handleSubsList(
 			};
 		});
 
-		if (all.length === 0 && builtinItems.length === 0) {
+		const allowed = normalizeSwitchAllowedProviderNames(ctx.cwd);
+		const profileItems: SubsDashboardItem[] = claudeCodeProfiles(ctx)
+			.filter((provider) => !allowed || allowed.includes(provider))
+			.map((provider) => ({
+				value: provider,
+				glyph: "\u25cf",
+				name: provider,
+				statusColor: "success",
+				statusGlyph: "\u25cf",
+				detail: "managed by Claude Code",
+				active: ctx.model?.provider === provider,
+			}));
+
+		if (all.length === 0 && builtinItems.length === 0 && profileItems.length === 0) {
 			ctx.ui.notify("No extra subscriptions configured. Use /subs add to create one.", "info");
 			return;
 		}
@@ -4799,6 +4808,7 @@ async function handleSubsList(
 			ctx,
 			[
 				{ heading: "built-in", items: builtinItems },
+				{ heading: "Claude Code", items: profileItems },
 				{ heading: "multi-pass", items: subItems },
 			],
 			preferredProviderName,
@@ -4806,6 +4816,9 @@ async function handleSubsList(
 		if (!selectedProviderName) return;
 
 		preferredProviderName = selectedProviderName;
+		if (profileItems.some((item) => item.value === selectedProviderName)) {
+			return handleSubsSwitch(pi, ctx, selectedProviderName);
+		}
 		if (selectedProviderName.startsWith("builtin:")) {
 			await showBuiltinProviderInfo(ctx, selectedProviderName.slice("builtin:".length));
 			continue;
@@ -5074,9 +5087,11 @@ async function handleSubsStatus(ctx: ExtensionCommandContext): Promise<void> {
 
 /** Get all provider names that belong to a base provider type (including the original) */
 function getAllProvidersForBase(
+	ctx: ExtensionContext,
 	baseProvider: string,
 	allSubs: SubEntry[],
 ): string[] {
+	if (baseProvider === "claude-code") return claudeCodeProfiles(ctx);
 	const providers = [baseProvider]; // original
 	for (const entry of allSubs) {
 		if (entry.provider === baseProvider) {
@@ -5282,7 +5297,7 @@ async function editPoolMembers(
 ): Promise<void> {
 	const envEntries = parseEnvConfig();
 	const allSubs = normalizeEntries(mergeConfigs(config, envEntries));
-	const availableProviders = getAllProvidersForBase(pool.baseProvider, allSubs);
+	const availableProviders = getAllProvidersForBase(ctx, pool.baseProvider, allSubs);
 	const selectedMembers = [...pool.members];
 
 	while (true) {
@@ -5375,6 +5390,7 @@ async function promptForPoolDefinition(
 		return `${p} -- ${t.displayName}`;
 	});
 
+	if (claudeCodeProfiles(ctx).length) providerLabels.push("claude-code -- Claude Code (CLI profiles)");
 	const selectedProvider = await ctx.ui.select("Pool base provider", providerLabels);
 	if (!selectedProvider) return undefined;
 	const baseProvider = selectedProvider.split(" -- ")[0];
@@ -5382,7 +5398,7 @@ async function promptForPoolDefinition(
 	const poolName = await ctx.ui.input("Pool name", `e.g. ${baseProvider}-pool`);
 	if (!poolName?.trim()) return undefined;
 
-	const allProviders = getAllProvidersForBase(baseProvider, allSubs);
+	const allProviders = getAllProvidersForBase(ctx, baseProvider, allSubs);
 	const authedProviders = allProviders.filter((p) =>
 		getAuthStorage(ctx).hasAuth(p),
 	);
@@ -5436,7 +5452,7 @@ async function promptForPoolDefinition(
 	// Ask for selection strategy
 	const strategyItems = [
 		"round-robin -- Rotate members sequentially (default)",
-		"quota-first -- Prefer the member with the most remaining quota",
+		...(baseProvider === "claude-code" ? [] : ["quota-first -- Prefer the member with the most remaining quota"]),
 		"scheduled -- Use per-member time windows and priority roles",
 		"custom -- Delegate to a JS selector script",
 	];
@@ -5568,6 +5584,12 @@ async function createAndPersistPool(
 }
 
 function getModelsForPool(pool: PoolConfig, ctx?: ExtensionContext | ExtensionCommandContext): string[] {
+	if (pool.baseProvider === "claude-code") {
+		if (!ctx) return [];
+		return [...new Set(claudeCodeModels(ctx)
+			.filter((model) => pool.members.includes(model.provider))
+			.map((model) => model.id))];
+	}
 	// Prefer Pi's live model registry when a context is available so pools pick up
 	// providers/models that Pi knows about but the static pi-ai catalog does not
 	// (e.g. kimi-coding/k3.1-pro). The static catalog is kept as a fallback for
@@ -5714,7 +5736,7 @@ async function changePoolStrategy(
 	const selected = await showWrappedSelect(ctx, {
 		title: `Strategy: ${pool.name}`,
 		subtitle: `Currently: ${current}`,
-		items,
+		items: pool.baseProvider === "claude-code" ? items.filter((item) => item.value !== "quota-first") : items,
 		initialValue: current,
 		confirmHint: "select",
 		cancelHint: "back",
@@ -6217,6 +6239,8 @@ function classifyPoolMemberSkip(
 	provider: string,
 	authStorage: { hasAuth(provider: string): boolean },
 	exhausted: boolean,
+	ctx: ExtensionContext | undefined,
+	modelId: string,
 ): FailoverSkip | null {
 	if (!authStorage.hasAuth(provider)) {
 		return {
@@ -6232,6 +6256,15 @@ function classifyPoolMemberSkip(
 			poolName,
 			reason: "exhausted",
 			detail: `${provider} skipped (cooldown active)`,
+		};
+	}
+	if (ctx && provider.startsWith("claude-code") &&
+		!claudeCodeModels(ctx).some((model) => model.provider === provider && model.id === modelId)) {
+		return {
+			type: "pool-member",
+			poolName,
+			reason: "unavailable-model",
+			detail: `${provider} skipped (model ${modelId} unavailable)`,
 		};
 	}
 	return null;
@@ -6656,6 +6689,7 @@ async function handlePoolProject(
 			...SUPPORTED_PROVIDERS.filter((p) =>
 				getAuthStorage(ctx).hasAuth(p),
 			),
+			...claudeCodeProfiles(ctx),
 			...allSubs.map((s) => subProviderName(s)),
 		];
 
