@@ -424,6 +424,17 @@ Presets are stored in `~/.pi/agent/multi-pass.json`:
 
 Presets work with pools: if an entry's provider belongs to a pool, rate-limit failover still rotates within that pool before trying the next preset entry.
 
+## Claude Code profiles (external)
+
+With [pi-claude-code](https://github.com/earendil-works/pi-claude-code) installed, Multi-pass discovers available `claude-code` providers that Pi identifies as subscription logins. Named profiles require a version of that extension that registers them. The original, single-login extension exposes only `claude-code`.
+
+- Sign in with the official Claude CLI for each configuration directory. Use the Claude Code extension to register profiles; **do not** add them with `/subs add anthropic`. That creates a separate direct OAuth login.
+- Use `/subs list` or `/subs switch claude-code-work` to select an available profile. Use the exact provider IDs in project `allowedSubs` lists.
+- To opt into failover, choose **Claude Code (CLI profiles)** in `/pool create`. Only group accounts authorized to see the same project: switching in Pi can send conversation history and tool results to the next account.
+- CLI profiles do not expose an OAuth quota endpoint to Multi-pass. They are not included in `/subs limits` or `quota-first` selection.
+
+Claude Code handles sign-in and token renewal. Multi-pass does not import, refresh, share or revoke CLI credentials. The bridge reports usage-credit billing errors, and Multi-pass will not retry them on another profile. This is not a spending cap: [Anthropic can bill third-party usage separately](https://support.claude.com/en/articles/13189465), and a charge may already have occurred. Disable usage credits on each account if you want to avoid extra charges.
+
 ## Supported providers
 
 | Provider key | Service |
