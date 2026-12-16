@@ -47,6 +47,7 @@ import {
 } from "fs";
 import { homedir } from "os";
 import lockfile from "proper-lockfile";
+import { readClaudeUsage } from "../lib/claude-usage.ts";
 import { decodeShareText, encodeShareFrames, encodeShareText, ShareFrameCollector, validateBundle, type ShareBundle, type SharedAccount } from "../lib/share.ts";
 import { configuredModelOverride, matchesCatalogModel, mergeCatalog, minimaxBase, minimaxChoiceRank, ordinaryModelChoices, type CatalogEntry } from "../lib/model-choices.ts";
 import { dirname, isAbsolute, join } from "path";
@@ -617,6 +618,8 @@ function stopTokenKeeper(): void {
 }
 
 interface QuotaAccount {
+	claudeUsage?: (signal?: AbortSignal) => Promise<unknown>;
+	modelId?: string;
 	providerName: string;
 	baseProvider: string;
 	displayName: string;
@@ -1154,6 +1157,8 @@ const BALANCE_QUOTA_TTL_MS = 5 * 60_000;
 const BALANCE_QUOTA_TIMEOUT_MS = 4_000;
 
 interface BalanceReading {
+	modelId?: string;
+	resetAt?: number;
 	kind: QuotaStatusKind;
 	/** Percent left in the account's tightest window. */
 	score: number;
@@ -1174,12 +1179,13 @@ function readBalanceCacheFile(): Record<string, BalanceReading> {
 }
 
 /** Readings of every member taken within the TTL, or undefined when any is missing or old. */
-function readBalanceCache(members: string[], now: number): Map<string, BalanceReading> | undefined {
+function readBalanceCache(members: string[], now: number, modelId?: string): Map<string, BalanceReading> | undefined {
 	const stored = readBalanceCacheFile();
 	const readings = new Map<string, BalanceReading>();
 	for (const member of members) {
 		const reading = stored[member];
-		if (!reading || reading.kind === "error" || reading.kind === "missing-auth"
+		if (!reading || reading.modelId !== modelId || (reading.resetAt !== undefined && reading.resetAt <= now / 1000)
+			|| reading.kind === "error" || reading.kind === "missing-auth"
 			|| !Number.isFinite(reading.score) || typeof reading.at !== "number"
 			|| now - reading.at > BALANCE_QUOTA_TTL_MS || reading.at > now) {
 			return undefined;
@@ -1220,8 +1226,10 @@ function pickBalancedMember(current: string, readings: Map<string, { kind: Quota
 async function fetchBalanceReadings(
 	ctx: ExtensionContext,
 	members: string[],
+	claudeModelId?: string,
 ): Promise<Map<string, BalanceReading>> {
 	const accounts: QuotaAccount[] = await Promise.all(members.map(async (providerName) => {
+		if (claudeModelId) return claudeCodeQuotaAccount(ctx, providerName, claudeModelId);
 		// Request-time auth renews an expired token, and an idle account's stored one usually is.
 		const access = await ctx.modelRegistry.getApiKeyForProvider(providerName);
 		const stored = getAuthStorage(ctx).get(providerName);
@@ -1236,7 +1244,11 @@ async function fetchBalanceReadings(
 	const at = Date.now();
 	const readings = new Map(results.map((result) => [
 		result.account.providerName,
-		{ kind: result.kind, score: result.score, at },
+		{
+			kind: result.kind, score: result.score, at, modelId: claudeModelId,
+			resetAt: claudeModelId && result.windows?.length
+				? Math.min(...result.windows.map(w => w.resetAt!)) : undefined,
+		},
 	]));
 	writeBalanceCache(new Map([...readings].filter(([, reading]) =>
 		reading.kind !== "error" && reading.kind !== "missing-auth")));
@@ -1731,6 +1743,7 @@ function collectQuotaAccounts(ctx: ExtensionContext): QuotaAccount[] {
 	};
 
 	for (const checker of PROVIDER_QUOTA_CHECKERS) {
+		if (checker.baseProvider === "claude-code") continue;
 		if (getAuthStorage(ctx).hasAuth(checker.baseProvider)) {
 			pushAccount(
 				checker.baseProvider,
@@ -2127,8 +2140,48 @@ const openaiQuotaChecker: ProviderQuotaChecker = {
 	},
 };
 
+function claudeCodeQuotaAccount(ctx: ExtensionContext, providerName: string, modelId?: string): QuotaAccount {
+	return {
+		providerName, baseProvider: "claude-code", displayName: providerName, modelId,
+		async claudeUsage(signal) {
+			const auth = await ctx.modelRegistry.getProviderAuth(providerName);
+			return readClaudeUsage(providerName, auth?.env ?? {}, signal);
+		},
+	};
+}
+
+const claudeCodeQuotaChecker: ProviderQuotaChecker = {
+	baseProvider: "claude-code",
+	async check(account, signal) {
+		try {
+			const usage = getRecord(await account.claudeUsage?.(signal));
+			const snapshot = parseAnthropicUsageSnapshot(usage?.rate_limits);
+			// A scoped weekly limit for another model must not steer this request.
+			const model = account.modelId?.toLowerCase().split("-");
+			snapshot.windows = snapshot.windows.filter(w => !model || !w.label.startsWith("7d ")
+				|| model.includes(w.label.slice(3).toLowerCase()));
+			if (!snapshot.windows.some(w => w.label === "5h" || w.label === "7d")
+				|| snapshot.windows.some(w => !w.resetAt || w.resetAt <= Date.now() / 1000)) {
+				throw new Error("Missing or expired usage");
+			}
+			const { kind, score } = classifyAnthropicQuotaKind(snapshot);
+			const details = snapshot.windows.map(w =>
+				`${w.label} ${formatRemainingPercent(w.remainingPercent)} left, resets ${formatResetLong(w.resetAt)}`);
+			return {
+				account, kind, score, summary: details.join(" | "), details,
+				planType: typeof usage?.subscription_type === "string" ? usage.subscription_type : undefined,
+				windows: snapshot.windows, worstRemainingPercent: score,
+			};
+		} catch {
+			// Never surface raw CLI output, environment or credentials.
+			return { account, kind: "error", score: 0, summary: "Claude Code usage unavailable", details: [] };
+		}
+	},
+};
+
 const PROVIDER_QUOTA_CHECKERS: ProviderQuotaChecker[] = [
 	anthropicQuotaChecker,
+	claudeCodeQuotaChecker,
 	codexQuotaChecker,
 	openaiQuotaChecker,
 	googleGeminiCliQuotaChecker,
@@ -2366,6 +2419,11 @@ async function selectQuotaResultCards(
 async function handleSubsLimits(ctx: ExtensionCommandContext): Promise<void> {
 	const allowedProviderNames = normalizeQuotaAllowedProviderNames(ctx.cwd);
 	const accounts = collectQuotaAccounts(ctx);
+	for (const provider of claudeCodeProfiles(ctx)) {
+		if (!allowedProviderNames || allowedProviderNames.includes(provider)) {
+			accounts.push(claudeCodeQuotaAccount(ctx, provider));
+		}
+	}
 	if (accounts.length === 0) {
 		const suffix = allowedProviderNames && allowedProviderNames.length > 0
 			? ` for this project restriction (${allowedProviderNames.join(", ")})`
@@ -3365,6 +3423,7 @@ function summarizeTraceError(errorMessage: string): string {
 }
 
 class PoolManager {
+	claudePlaced = false;
 	private pools: Map<string, PoolConfig> = new Map();
 	private poolStates: Map<string, PoolState> = new Map();
 	/** Map from provider name -> pool name (for quick lookup) */
@@ -3753,14 +3812,10 @@ class PoolManager {
 		if (poolCandidates.length < 2 && strategy !== "custom") return;
 
 		if (strategy === "quota-first") {
-			if (pool.baseProvider === "claude-code") return;
 			try {
-				const best = await this.getQuotaBestMember(
-					pool,
-					currentModel.provider,
-					getAuthStorage(ctx),
-					cascade.attemptedProviders,
-				);
+				const best = pool.baseProvider === "claude-code"
+					? pickBalancedMember("", await fetchBalanceReadings(ctx, poolCandidates.map(c => c.provider), currentModel.id))
+					: await this.getQuotaBestMember(pool, currentModel.provider, getAuthStorage(ctx), cascade.attemptedProviders);
 				if (best) {
 					const bestIdx = plan.candidates.findIndex(
 						(c) => c.provider === best && c.source === "pool",
@@ -4322,6 +4377,7 @@ async function handleSubsModel(
 async function handleSubsSwitch(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
+	poolManager: PoolManager,
 	requestedProviderName?: string,
 ): Promise<void> {
 	const options = getSwitchableProviderOptions(ctx);
@@ -4363,6 +4419,7 @@ async function handleSubsSwitch(
 		return;
 	}
 	if (ctx.model?.provider === nextModel.provider && ctx.model?.id === nextModel.id) {
+		if (nextModel.api === "claude-code-stream-json") poolManager.claudePlaced = true;
 		ctx.ui.notify(`Already using ${selected.label} (${nextModel.id}).`, "info");
 		return;
 	}
@@ -4372,6 +4429,7 @@ async function handleSubsSwitch(
 		ctx.ui.notify(`Failed to switch to ${selected.label}.`, "error");
 		return;
 	}
+	if (nextModel.api === "claude-code-stream-json") poolManager.claudePlaced = true;
 	ctx.ui.notify(`Switched to ${selected.label} (${nextModel.id}).`, "info");
 }
 
@@ -4817,7 +4875,7 @@ async function handleSubsList(
 
 		preferredProviderName = selectedProviderName;
 		if (profileItems.some((item) => item.value === selectedProviderName)) {
-			return handleSubsSwitch(pi, ctx, selectedProviderName);
+			return handleSubsSwitch(pi, ctx, poolManager, selectedProviderName);
 		}
 		if (selectedProviderName.startsWith("builtin:")) {
 			await showBuiltinProviderInfo(ctx, selectedProviderName.slice("builtin:".length));
@@ -5452,7 +5510,7 @@ async function promptForPoolDefinition(
 	// Ask for selection strategy
 	const strategyItems = [
 		"round-robin -- Rotate members sequentially (default)",
-		...(baseProvider === "claude-code" ? [] : ["quota-first -- Prefer the member with the most remaining quota"]),
+		"quota-first -- Prefer the member with the most remaining quota",
 		"scheduled -- Use per-member time windows and priority roles",
 		"custom -- Delegate to a JS selector script",
 	];
@@ -5736,7 +5794,7 @@ async function changePoolStrategy(
 	const selected = await showWrappedSelect(ctx, {
 		title: `Strategy: ${pool.name}`,
 		subtitle: `Currently: ${current}`,
-		items: pool.baseProvider === "claude-code" ? items.filter((item) => item.value !== "quota-first") : items,
+		items,
 		initialValue: current,
 		confirmHint: "select",
 		cancelHint: "back",
@@ -7093,7 +7151,7 @@ async function handleSubsMenu(
 		{ value: "switch", label: "switch", description: "Switch to a different subscription/provider now" },
 		{ value: "model", label: "model", description: "Pick a model with pretty subscription labels (replaces /model)" },
 		{ value: "status", label: "status", description: "Show auth status and token info" },
-		{ value: "limits", label: "limits", description: "Check built-in quota support (Anthropic + Codex + Google)" },
+		{ value: "limits", label: "limits", description: "Check limits (Claude Code, Anthropic, Codex, Google)" },
 		{ value: "share", label: "share", description: "Export one OAuth account as offline QR frames (experimental)" },
 		{ value: "receive", label: "receive", description: "Import offline QR frames from another pi" },
 		{ value: "statusbar", label: "statusbar", description: "Toggle omarchy-style footer status bar" },
@@ -7131,7 +7189,7 @@ async function handleSubsMenu(
 				await handleSubsLogout(ctx);
 				break;
 			case "switch":
-				await handleSubsSwitch(pi, ctx);
+				await handleSubsSwitch(pi, ctx, poolManager);
 				break;
 			case "model":
 				await handleSubsModel(pi, ctx);
@@ -7907,9 +7965,12 @@ export default function multiSub(pi: ExtensionAPI) {
 		if (!pool?.enabled || pool.strategy !== "quota-first") return undefined;
 		if (!PROVIDER_QUOTA_CHECKERS.some((checker) => checker.baseProvider === pool.baseProvider)) return undefined;
 		const allowed = loadEffectiveConfig(ctx.cwd).allowedProviderNames;
+		const eligible = pool.baseProvider === "claude-code"
+			? new Set(claudeCodeModels(ctx).filter(m => m.id === ctx.model?.id).map(m => m.provider))
+			: undefined;
 		const members = poolManager
 			.getAvailableMembers(pool, getAuthStorage(ctx))
-			.filter((member) => !allowed || allowed.includes(member));
+			.filter(member => (!allowed || allowed.includes(member)) && (!eligible || eligible.has(member)));
 		if (members.length < 2 || !members.includes(ctx.model.provider)) return undefined;
 		return { pool, members };
 	};
@@ -7918,16 +7979,24 @@ export default function multiSub(pi: ExtensionAPI) {
 		const from = ctx.model?.provider;
 		const candidates = balanceCandidates(ctx);
 		if (!from || !candidates) return undefined;
-		const readings = readBalanceCache(candidates.members, Date.now())
-			?? await fetchBalanceReadings(ctx, candidates.members);
+		const modelId = candidates.pool.baseProvider === "claude-code" ? ctx.model?.id : undefined;
+		const readings = readBalanceCache(candidates.members, Date.now(), modelId)
+			?? await fetchBalanceReadings(ctx, candidates.members, modelId);
 		return { from, to: pickBalancedMember(from, readings) };
 	};
 
 	let pendingBalance: Promise<{ from: string; to: string } | undefined> | undefined;
 
 	const switchToBalancedMember = async (ctx: ExtensionContext): Promise<void> => {
-		const balance = pendingBalance;
+		let balance = pendingBalance;
 		pendingBalance = undefined;
+		if (ctx.model?.api === "claude-code-stream-json") {
+			if (poolManager.claudePlaced) return;
+			poolManager.claudePlaced = true;
+			// A session may start on Codex and enter this pool much later.
+			balance = readBalancedMember(ctx).catch(() => undefined);
+		}
+		const modelId = ctx.model?.id;
 		if (!balance) return;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const pick = await Promise.race([
@@ -7938,7 +8007,7 @@ export default function multiSub(pi: ExtensionAPI) {
 		]);
 		clearTimeout(timer);
 		// Someone chose another model since the reading began; their choice stands.
-		if (!pick || pick.to === pick.from || !ctx.model || ctx.model.provider !== pick.from) return;
+		if (!pick || pick.to === pick.from || !ctx.model || ctx.model.provider !== pick.from || ctx.model.id !== modelId) return;
 		// Checked again because the config may have changed while usage was read.
 		const candidates = balanceCandidates(ctx);
 		if (!candidates?.members.includes(pick.to)) return;
@@ -7988,9 +8057,12 @@ export default function multiSub(pi: ExtensionAPI) {
 
 		await enforceProjectRestriction(ctx, "session");
 
-		// Only a conversation without messages balances: resumed and forked ones keep their model.
+		// A prior Claude Code response on this branch pins the account even after a resume.
 		const fresh = !ctx.sessionManager.getEntries().some((entry) => entry.type === "message");
-		pendingBalance = fresh ? readBalancedMember(ctx).catch(() => undefined) : undefined;
+		poolManager.claudePlaced = !fresh && ctx.sessionManager.getBranch().some(entry =>
+			entry.type === "message" && entry.message.role === "assistant" && entry.message.api === "claude-code-stream-json");
+		pendingBalance = fresh && ctx.model?.api !== "claude-code-stream-json"
+			? readBalancedMember(ctx).catch(() => undefined) : undefined;
 	});
 
 	pi.on("model_select", async (_event, ctx) => {
@@ -8108,7 +8180,7 @@ export default function multiSub(pi: ExtensionAPI) {
 				case "logout":
 					return handleSubsLogout(ctx);
 				case "switch":
-					return handleSubsSwitch(pi, ctx, rest || undefined);
+					return handleSubsSwitch(pi, ctx, poolManager, rest || undefined);
 				case "model":
 				case "m":
 					return handleSubsModel(pi, ctx, rest || undefined);
