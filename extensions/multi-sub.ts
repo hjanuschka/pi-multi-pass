@@ -147,19 +147,75 @@ interface AuthEventLike {
 	expiresInSeconds?: number;
 }
 
-const builtinOAuthFlows = new Map<string, BuiltinOAuthFlow>();
+type OAuthProviderLookup = {
+	getProvider?(providerId: string): { auth?: { oauth?: unknown } } | undefined;
+	getRegisteredProviderConfig?(providerId: string): { oauth?: unknown } | undefined;
+	getRegisteredNativeProvider?(providerId: string): { auth?: { oauth?: unknown } } | undefined;
+};
 
-function getBuiltinOAuthFlow(providerId: string): BuiltinOAuthFlow {
+const builtinOAuthFlows = new Map<string, BuiltinOAuthFlow>();
+let liveModelRegistry: OAuthProviderLookup | undefined;
+let runtimeOAuthCatalogPromise: Promise<OAuthProviderLookup | undefined> | undefined;
+
+function isBuiltinOAuthFlow(flow: unknown): flow is BuiltinOAuthFlow {
+	return !!flow
+		&& typeof (flow as BuiltinOAuthFlow).login === "function"
+		&& typeof (flow as BuiltinOAuthFlow).refresh === "function";
+}
+
+function findCatalogOAuthFlow(providerId: string): BuiltinOAuthFlow | undefined {
 	const cached = builtinOAuthFlows.get(providerId);
 	if (cached) return cached;
-	const flow = builtinProviders().find((p) => p.id === providerId)?.auth?.oauth as
-		| BuiltinOAuthFlow
-		| undefined;
-	if (!flow || typeof flow.login !== "function" || typeof flow.refresh !== "function") {
-		throw new Error(`No built-in OAuth flow available for provider "${providerId}"`);
+	const builtinFlow = builtinProviders().find((p) => p.id === providerId)?.auth?.oauth;
+	if (isBuiltinOAuthFlow(builtinFlow)) {
+		builtinOAuthFlows.set(providerId, builtinFlow);
+		return builtinFlow;
 	}
-	builtinOAuthFlows.set(providerId, flow);
-	return flow;
+	// Providers like `google-ai-ultra` require pi's own Google OAuth client and
+	// are registered on ModelRuntime rather than returned by `builtinProviders()`.
+	if (
+		!liveModelRegistry?.getRegisteredProviderConfig?.(providerId)?.oauth &&
+		!liveModelRegistry?.getRegisteredNativeProvider?.(providerId)?.auth?.oauth
+	) {
+		const runtimeFlow = liveModelRegistry?.getProvider?.(providerId)?.auth?.oauth;
+		if (isBuiltinOAuthFlow(runtimeFlow)) {
+			builtinOAuthFlows.set(providerId, runtimeFlow);
+			return runtimeFlow;
+		}
+	}
+	return undefined;
+}
+
+function loadRuntimeOAuthCatalog(): Promise<OAuthProviderLookup | undefined> {
+	runtimeOAuthCatalogPromise ??= import("@earendil-works/pi-coding-agent")
+		.then((mod) =>
+			typeof mod.ModelRuntime?.create === "function"
+				? mod.ModelRuntime.create({
+						credentials: {
+							read: async () => undefined,
+							list: async () => [],
+							modify: async () => undefined,
+							delete: async () => {},
+						},
+						modelsPath: null,
+						refreshOnCreate: false,
+					})
+				: undefined,
+		)
+		.catch(() => undefined);
+	return runtimeOAuthCatalogPromise;
+}
+
+async function resolveBuiltinOAuthFlow(providerId: string): Promise<BuiltinOAuthFlow> {
+	const syncFlow = findCatalogOAuthFlow(providerId);
+	if (syncFlow) return syncFlow;
+	const runtime = await loadRuntimeOAuthCatalog();
+	const runtimeFlow = runtime?.getProvider?.(providerId)?.auth?.oauth;
+	if (isBuiltinOAuthFlow(runtimeFlow)) {
+		builtinOAuthFlows.set(providerId, runtimeFlow);
+		return runtimeFlow;
+	}
+	throw new Error(`No built-in OAuth flow available for provider "${providerId}"`);
 }
 
 /** Adapt legacy OAuthLoginCallbacks to the new pi-ai AuthInteraction surface. */
@@ -208,18 +264,13 @@ function asOAuthCredential(credentials: OAuthCredentials): OAuthCredentials & { 
 function flowBackedOAuth(
 	providerId: string,
 	name: string,
-	options?: { usesCallbackServer?: boolean },
+	options?: { usesCallbackServer?: boolean; isSubscription?: boolean },
 ): Omit<OAuthProviderInterface, "id"> {
 	// Mirror the built-in flow's subscription flag so extra accounts light up
 	// pi's subscription handling (e.g. the footer indicator via
-	// modelRuntime.isUsingSubscription). Guarded: providers without a flow in
-	// the installed pi-ai version must not break registration.
-	let isSubscription: boolean | undefined;
-	try {
-		isSubscription = getBuiltinOAuthFlow(providerId).isSubscription;
-	} catch {
-		// no built-in flow available; leave the flag unset
-	}
+	// modelRuntime.isUsingSubscription). Providers registered on ModelRuntime
+	// outside builtinProviders() (such as google-ai-ultra) pass options.isSubscription.
+	const isSubscription = findCatalogOAuthFlow(providerId)?.isSubscription ?? options?.isSubscription;
 	return {
 		name,
 		isSubscription,
@@ -230,13 +281,15 @@ function flowBackedOAuth(
 			// legacy extension OAuth adapter does not, so we mint/reuse the same
 			// deviceId pi stores in settings.json and forward it here. Harmless for
 			// flows that ignore it.
-			return getBuiltinOAuthFlow(providerId).login(
+			const flow = await resolveBuiltinOAuthFlow(providerId);
+			return flow.login(
 				toAuthInteraction(callbacks),
 				{ getDeviceId: () => getAgentDeviceId() },
 			);
 		},
 		async refreshToken(credentials: OAuthCredentials, signal?: AbortSignal): Promise<OAuthCredentials> {
-			return getBuiltinOAuthFlow(providerId).refresh(
+			const flow = await resolveBuiltinOAuthFlow(providerId);
+			return flow.refresh(
 				asOAuthCredential(credentials),
 				signal ?? new AbortController().signal,
 			);
@@ -281,6 +334,7 @@ function getGitHubCopilotBaseUrl(token: string | undefined, enterpriseUrl: strin
 interface ProviderTemplate {
 	displayName: string;
 	apiKey?: string;
+	authHeader?: boolean;
 	usesCallbackServer?: boolean;
 	buildOAuth?(index: number): Omit<OAuthProviderInterface, "id">;
 	buildModifyModels?(providerName: string): OAuthProviderInterface["modifyModels"];
@@ -352,10 +406,12 @@ const PROVIDER_TEMPLATES: Record<string, ProviderTemplate> = {
 
 	"google-ai-ultra": {
 		displayName: "Google AI Ultra plan",
+		authHeader: true,
 		usesCallbackServer: true,
 		buildOAuth(index: number) {
 			return flowBackedOAuth("google-ai-ultra", `Google AI Ultra #${index}`, {
 				usesCallbackServer: true,
+				isSubscription: true,
 			});
 		},
 	},
@@ -550,7 +606,8 @@ function keepFreshCredential(
 		if (!credential || typeof credential.refresh !== "string" || credential.refresh.length === 0) {
 			throw new Error(`No refresh token stored for ${account}`);
 		}
-		const refreshed = await getBuiltinOAuthFlow(baseProvider).refresh(
+		const flow = await resolveBuiltinOAuthFlow(baseProvider);
+		const refreshed = await flow.refresh(
 			asOAuthCredential(credential as OAuthCredentials),
 			AbortSignal.timeout(TOKEN_REFRESH_TIMEOUT_MS),
 		);
@@ -1446,7 +1503,7 @@ async function resolveGoogleQuotaAccess(
 	if (typeof auth.refresh === "string" && auth.refresh.length > 0) {
 		// pi-ai >= 0.84: use the built-in provider OAuth flow to refresh the
 		// access token instead of the removed refreshGoogleCloudToken helpers.
-		const flow = getBuiltinOAuthFlow(account.baseProvider);
+		const flow = await resolveBuiltinOAuthFlow(account.baseProvider);
 		const credentials = await flow.refresh(
 			asOAuthCredential({
 				access: auth.access ?? "",
@@ -3067,6 +3124,7 @@ function registerSub(pi: ExtensionAPI, entry: SubEntry): void {
 		baseUrl,
 		api: builtinModels[0]?.api,
 		apiKey: template.apiKey,
+		...(template.authHeader !== undefined ? { authHeader: template.authHeader } : {}),
 		oauth: oauth && modifyModels ? { ...oauth, modifyModels } : oauth,
 		models,
 		refreshModels: async () => liveSubscriptionModels(entry, name),
@@ -7164,6 +7222,9 @@ async function handlePresetCreate(
 	for (const provider of builtinProviders()) {
 		allProviders.push(provider.id);
 	}
+	if (!allProviders.includes("google-ai-ultra") && ctx.modelRegistry.getProvider?.("google-ai-ultra")) {
+		allProviders.push("google-ai-ultra");
+	}
 	for (const entry of allSubs) {
 		allProviders.push(subProviderName(entry));
 	}
@@ -7921,6 +7982,7 @@ export default function multiSub(pi: ExtensionAPI) {
 
 	// On session start, reload pools with project-level config
 	pi.on("session_start", async (_event, ctx) => {
+		liveModelRegistry = ctx.modelRegistry;
 		const effective = loadEffectiveConfig(ctx.cwd);
 		poolManager.loadPools(effective.pools);
 
