@@ -45,6 +45,7 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "fs";
+import { createHash } from "crypto";
 import { homedir } from "os";
 import lockfile from "proper-lockfile";
 import { readClaudeUsage } from "../lib/claude-usage.ts";
@@ -558,22 +559,31 @@ function readAuthFile(path = getAuthFilePath()): AuthFile {
 
 /**
  * Run `edit` while holding the same lock pi takes for auth.json, writing the
- * map back only when the edit reports a change.
+ * map back only when the edit reports a change. `lockHeld`: the caller already
+ * holds that lock, and taking it again would wait for itself.
  */
 async function withAuthFile<T>(
 	edit: (stored: AuthFile) => Promise<{ value: T; changed?: boolean }> | { value: T; changed?: boolean },
+	lockHeld = false,
 ): Promise<T> {
 	const path = getAuthFilePath();
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	if (!existsSync(path)) writeFileSync(path, "{}", { mode: 0o600 });
-	const release = await lockfile.lock(path, { realpath: false, retries: { retries: 10, minTimeout: 50 } });
+	const release = lockHeld
+		? undefined
+		: await lockfile.lock(path, { realpath: false, retries: { retries: 10, minTimeout: 50 } });
 	try {
 		const stored = readAuthFile(path);
+		const before = structuredClone(stored);
 		const { value, changed } = await edit(stored);
-		if (changed) writeFileSync(path, JSON.stringify(stored, null, 2), { mode: 0o600 });
+		if (changed) {
+			// A lock can go stale during a slow refresh: put only the changed accounts onto the file as it is now.
+			const edited = Object.entries(stored).filter(([account, entry]) => JSON.stringify(entry) !== JSON.stringify(before[account]));
+			writeFileSync(path, JSON.stringify({ ...readAuthFile(path), ...Object.fromEntries(edited) }, null, 2), { mode: 0o600 });
+		}
 		return value;
 	} finally {
-		await release();
+		await release?.();
 	}
 }
 
@@ -594,6 +604,89 @@ function baseProviderForAccount(account: string): string | undefined {
 }
 
 const refreshesInFlight = new Map<string, Promise<OAuthCredentials>>();
+/** Refreshes pi asked for, apart from the keeper's: a keeper run may be waiting for the lock pi holds meanwhile. */
+const refreshesForPi = new Map<string, Promise<OAuthCredentials>>();
+
+/** The provider refused the refresh token itself; the same token never works again, unlike a timeout or a 5xx. */
+const REFUSED_LOGIN_PATTERN = /invalid_grant|invalid_refresh_token|refresh_token_(?:expired|invalidated|reused)/i;
+
+function isRefusedLogin(error: unknown): boolean {
+	return REFUSED_LOGIN_PATTERN.test(error instanceof Error ? error.message : String(error));
+}
+
+function refreshTokenDigest(refresh: string): string {
+	return createHash("sha256").update(refresh).digest("hex");
+}
+
+/**
+ * Refused logins, as account -> SHA-256 of the refused refresh token. Every pi process reads it, so a dead login
+ * costs one request and one auth.json lock per machine, not one per process and minute. A new login brings
+ * another refresh token, which no longer matches.
+ */
+function getRefusedLoginsPath(): string {
+	return join(getAgentDir(), "multi-pass-refused.json");
+}
+
+function readRefusedLogins(): Record<string, string> {
+	try {
+		const parsed = JSON.parse(readFileSync(getRefusedLoginsPath(), "utf-8"));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+/** Call while holding the auth.json lock: it also keeps two processes from writing this file at once. */
+function rememberRefusedLogin(account: string, refresh: string): void {
+	const path = getRefusedLoginsPath();
+	const temp = `${path}.${process.pid}.tmp`;
+	try {
+		writeFileSync(temp, JSON.stringify({ ...readRefusedLogins(), [account]: refreshTokenDigest(refresh) }, null, 2), { mode: 0o600 });
+		renameSync(temp, path);
+	} catch {
+		// Without the file the next refresh asks the provider again, as before.
+	}
+}
+
+/** The error for an expired login whose refresh token was refused before; undefined when a refresh is worth trying. */
+function knownRefusal(account: string, entry: AuthStorageEntry | undefined): Error | undefined {
+	if (!isOAuthEntry(entry) || entry.expires > Date.now() + AUTH_REFRESH_SKEW_MS) return undefined;
+	if (readRefusedLogins()[account] !== refreshTokenDigest(entry.refresh)) return undefined;
+	return new Error(`Refresh token for ${account} is invalid (invalid_grant on an earlier attempt). Sign in again with /login ${account}.`);
+}
+
+/** Refusals this process already reported, as account -> token digest: one notice per dead login, not one per minute. */
+const reportedRefusals = new Map<string, string>();
+/** Reported before a session could show them: the first keeper run starts while the extension loads. */
+const unshownRefusals = new Set<string>();
+let showRefusedLogin: ((account: string) => void) | undefined;
+
+function flushRefusedLogins(): void {
+	for (const account of unshownRefusals) {
+		if (!showRefusedLogin) return;
+		try {
+			showRefusedLogin(account);
+			unshownRefusals.delete(account);
+		} catch {
+			showRefusedLogin = undefined; // that session is gone; the next session_start shows it
+		}
+	}
+}
+
+function reportRefusedLogin(account: string, refresh: string): void {
+	providersRequiringReauthentication.add(account);
+	const digest = refreshTokenDigest(refresh);
+	if (reportedRefusals.get(account) === digest) return;
+	reportedRefusals.set(account, digest);
+	unshownRefusals.add(account);
+	flushRefusedLogins();
+}
+
+function clearRefusedLogin(account: string): void {
+	if (!reportedRefusals.delete(account)) return;
+	unshownRefusals.delete(account);
+	providersRequiringReauthentication.delete(account);
+}
 
 /**
  * Refresh `account` and store the rotated credential in the same locked
@@ -601,34 +694,56 @@ const refreshesInFlight = new Map<string, Promise<OAuthCredentials>>();
  * moment they answer, so a rotation that is not written costs the login:
  * pi drops it whenever its 15s refresh deadline or its auth.json lock runs
  * out first, which is routine with many concurrent sessions.
+ *
+ * pi calls a provider's refresh while it holds the auth.json lock (`withLockAsync` in its auth storage). `lockHeld` says so: waiting
+ * for the lock there, directly or by joining a keeper run, blocks this pi and every other one until a timeout.
  */
 function keepFreshCredential(
 	account: string,
 	baseProvider: string,
 	hint?: OAuthCredentials,
+	lockHeld = false,
 ): Promise<OAuthCredentials> {
-	const inFlight = refreshesInFlight.get(account);
+	const running = lockHeld ? refreshesForPi : refreshesInFlight;
+	const inFlight = running.get(account);
 	if (inFlight) return inFlight;
 
-	const run = withAuthFile(async (stored) => {
+	// Before taking the lock: every other pi process waits for it.
+	try {
+		const refused = knownRefusal(account, readAuthFile()[account]);
+		if (refused) return Promise.reject(refused);
+	} catch {
+		// unreadable auth.json: the locked read below reports it
+	}
+
+	const run = withAuthFile(async (stored): Promise<{ value: OAuthCredentials; changed?: boolean }> => {
 		const current = stored[account];
 		if (isOAuthEntry(current) && current.expires > Date.now() + AUTH_REFRESH_SKEW_MS) {
 			return { value: current as unknown as OAuthCredentials };
 		}
+		// Another process may have been refused while this one waited for the lock.
+		const refused = knownRefusal(account, current);
+		if (refused) throw refused;
 		const credential = isOAuthEntry(current) ? current : hint;
 		if (!credential || typeof credential.refresh !== "string" || credential.refresh.length === 0) {
 			throw new Error(`No refresh token stored for ${account}`);
 		}
-		const flow = await resolveBuiltinOAuthFlow(baseProvider);
-		const refreshed = await flow.refresh(
-			asOAuthCredential(credential as OAuthCredentials),
-			AbortSignal.timeout(TOKEN_REFRESH_TIMEOUT_MS),
-		);
+		let refreshed: OAuthCredentials;
+		try {
+			const flow = await resolveBuiltinOAuthFlow(baseProvider);
+			refreshed = await flow.refresh(
+				asOAuthCredential(credential as OAuthCredentials),
+				AbortSignal.timeout(TOKEN_REFRESH_TIMEOUT_MS),
+			);
+		} catch (error) {
+			if (isOAuthEntry(current) && isRefusedLogin(error)) rememberRefusedLogin(account, current.refresh);
+			throw error;
+		}
 		stored[account] = { ...current, ...refreshed, type: "oauth" };
 		return { value: refreshed, changed: true };
-	}).finally(() => refreshesInFlight.delete(account));
+	}, lockHeld).finally(() => running.delete(account));
 
-	refreshesInFlight.set(account, run);
+	running.set(account, run);
 	return run;
 }
 
@@ -656,10 +771,19 @@ function startTokenKeeper(): void {
 		}
 		for (const [account, credential] of Object.entries(stored)) {
 			if (!isOAuthEntry(credential)) continue;
-			if (credential.expires > Date.now() + TOKEN_KEEPER_LEAD_MS) continue;
+			if (credential.expires > Date.now() + TOKEN_KEEPER_LEAD_MS) {
+				clearRefusedLogin(account);
+				continue;
+			}
 			const baseProvider = baseProviderForAccount(account);
 			if (!baseProvider) continue;
-			await keepFreshCredential(account, baseProvider).catch(() => {});
+			await keepFreshCredential(account, baseProvider).then(
+				() => clearRefusedLogin(account),
+				(error) => {
+					// Anything else (timeout, 5xx, busy lock) is tried again on the next run.
+					if (isRefusedLogin(error)) reportRefusedLogin(account, credential.refresh);
+				},
+			);
 		}
 	};
 
@@ -3178,7 +3302,7 @@ function registerSub(pi: ExtensionAPI, entry: SubEntry): void {
 		const defaultRefresh = oauth.refreshToken;
 		oauth.refreshToken = (credentials: OAuthCredentials, signal?: AbortSignal) =>
 			isTokenKeeperEnabled()
-				? keepFreshCredential(name, entry.provider, credentials)
+				? keepFreshCredential(name, entry.provider, credentials, true)
 				: defaultRefresh(credentials, signal);
 	}
 	const modifyModels = oauth ? template.buildModifyModels?.(name) : undefined;
@@ -8088,6 +8212,14 @@ export default function multiSub(pi: ExtensionAPI) {
 		liveModelRegistry = ctx.modelRegistry;
 		const effective = loadEffectiveConfig(ctx.cwd);
 		poolManager.loadPools(effective.pools);
+
+		showRefusedLogin = ctx.hasUI
+			? (account) => ctx.ui.notify(
+				`${getProviderDisplayName(account, effective.subscriptions)}: the sign-in is no longer valid. Run /login ${account} to sign in again.`,
+				"warning",
+			)
+			: undefined;
+		flushRefusedLogins();
 
 		const statusParts: string[] = [];
 		const enabledChains = effective.chains.filter((chain) => chain.enabled);

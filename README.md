@@ -116,6 +116,9 @@ Enabled with `/subs keeper` (or `"tokenKeeper": true` in
   provider or a cancelled request cannot drop it
 - covers built-in logins (`anthropic`, `openai`, `openai-codex`, ...) as well as extra
   subscriptions
+- when the provider refuses a refresh token for good, says once per session which
+  account needs `/login` and stops asking until you sign in again; only a SHA-256 of
+  the refused token is stored, in `~/.pi/agent/multi-pass-refused.json`
 
 Off by default: it changes who refreshes your credentials, so enable it only
 if you actually run several pi sessions at once.
