@@ -10,7 +10,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const source = await readFile(join(root, "extensions", "multi-sub.ts"), "utf8");
 
 // Rotated credentials are written inside the same lock that produced them.
-assert.match(source, /const run = withAuthFile\(async \(stored\) => \{/);
+assert.match(source, /const run = withAuthFile\(async \(stored\): Promise<\{ value: OAuthCredentials; changed\?: boolean \}> => \{/);
 assert.match(source, /stored\[account\] = \{ \.\.\.current, \.\.\.refreshed, type: "oauth" \};\n\t\treturn \{ value: refreshed, changed: true \};/);
 
 // A token another process already rotated is reused instead of refreshed again.
@@ -29,11 +29,11 @@ assert.match(source, /tokenKeeper: parsed\.tokenKeeper === true,/);
 assert.match(source, /if \(tokenKeeperTimer \|\| !isTokenKeeperEnabled\(\)\) return;/);
 assert.match(
 	source,
-	/isTokenKeeperEnabled\(\)\n\t\t\t\t\? keepFreshCredential\(name, entry\.provider, credentials\)\n\t\t\t\t: defaultRefresh\(credentials, signal\);/,
+	/isTokenKeeperEnabled\(\)\n\t\t\t\t\? keepFreshCredential\(name, entry\.provider, credentials, true\)\n\t\t\t\t: defaultRefresh\(credentials, signal\);/,
 );
 
 // Built-in logins are renewed ahead of pi's own five-minute window.
-assert.match(source, /if \(credential\.expires > Date\.now\(\) \+ TOKEN_KEEPER_LEAD_MS\) continue;/);
+assert.match(source, /if \(credential\.expires > Date\.now\(\) \+ TOKEN_KEEPER_LEAD_MS\) \{\n\t\t\t\tclearRefusedLogin\(account\);\n\t\t\t\tcontinue;/);
 assert.match(source, /tokenKeeperTimer = setInterval\(\(\) => void tick\(\), TOKEN_KEEPER_INTERVAL_MS\);/);
 assert.match(source, /tokenKeeperTimer\.unref\?\.\(\);/);
 assert.match(source, /export default function multiSub\(pi: ExtensionAPI\) \{\n\tstartTokenKeeper\(\);/);
