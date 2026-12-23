@@ -3172,6 +3172,12 @@ function subModelName(entry: SubEntry, originalName: string): string {
 	return parts.join(" \u00b7 ");
 }
 
+function subscriptionModelCompat(provider: string, compat: Model<Api>["compat"]): Model<Api>["compat"] {
+	return provider === "openai"
+		? { ...compat, supportsMidConvoEffort: false, supportsExplicitPromptCacheMode: false, supportsMaxOutputTokens: false }
+		: compat;
+}
+
 function cloneModels(originalProvider: string, index: number, entry?: SubEntry) {
 	const models = getModels(originalProvider as any) as Model<Api>[];
 	return models.map((m) => ({
@@ -3187,7 +3193,7 @@ function cloneModels(originalProvider: string, index: number, entry?: SubEntry) 
 		contextWindow: m.contextWindow,
 		maxTokens: m.maxTokens,
 		headers: m.headers ? { ...m.headers } : undefined,
-		compat: m.compat,
+		compat: subscriptionModelCompat(originalProvider, m.compat),
 	}));
 }
 
@@ -3231,6 +3237,7 @@ function liveSubscriptionModels(entry: SubEntry, name: string): Model<Api>[] {
 		...model,
 		provider: name,
 		name: subModelName(entry, model.name),
+		compat: subscriptionModelCompat(entry.provider, model.compat),
 	}));
 	mirroredCatalogs.set(name, catalog.map((item, index) => ({ ...item, model: models[index] })));
 	return models;

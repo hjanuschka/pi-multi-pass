@@ -454,6 +454,10 @@ Claude Code handles sign-in and token renewal. Multi-pass does not import, refre
 | `google-antigravity` | Antigravity |
 | `google-ai-ultra` | Google AI Ultra plan (pi >= 1.9.0) |
 
+Secondary `openai` accounts use ChatGPT sign-in request compatibility: mid-conversation effort updates, explicit prompt-cache options, and max output tokens are disabled, including for models added by the live catalog. This prevents ChatGPT subscription requests from returning `subscription_sharing_unsupported_capability` (#80). Other providers retain their catalog settings.
+
+Secondary `google-ai-ultra` accounts use Pi's Google OAuth flow and Bearer authorization; `/mp-preset create` includes the built-in plan when available (#81). Sign in to each account separately with `/login`.
+
 ## Built-in limits support
 
 `/subs limits` uses a provider-specific checker registry.

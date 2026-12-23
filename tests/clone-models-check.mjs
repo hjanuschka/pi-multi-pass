@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 const source = readFileSync(fileURLToPath(new URL("../extensions/multi-sub.ts", import.meta.url)), "utf8");
 
+const compatStart = source.indexOf("function subscriptionModelCompat(");
+const compat = stripTypeScriptTypes(source.slice(compatStart, source.indexOf("\n}\n", compatStart) + 2));
 const start = source.indexOf("function cloneModels(");
 assert.notEqual(start, -1, "cloneModels not found in multi-sub.ts");
 const body = stripTypeScriptTypes(source.slice(start, source.indexOf("\n}\n", start) + 2));
@@ -25,7 +27,7 @@ const catalog = [{
 const cloneModels = new Function(
 	"getModels",
 	"subModelName",
-	`${body}\nreturn cloneModels;`,
+	`${compat}\n${body}\nreturn cloneModels;`,
 )(() => catalog, (_entry, name) => name);
 
 const [clone] = cloneModels("anthropic", 2);
