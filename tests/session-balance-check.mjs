@@ -54,6 +54,11 @@ assert.equal(pickBalancedMember("a", new Map()), "a");
   assert.equal(makeReadBalanceCache({ a: { kind: "error", score: 0, at: now } })(["a"], now), undefined);
   assert.equal(makeReadBalanceCache({ a: { kind: "missing-auth", score: 0, at: now } })(["a"], now), undefined);
   assert.equal(makeReadBalanceCache({ a: { kind: "ready", score: NaN, at: now } })(["a"], now), undefined);
+  // A model-scoped CLI limit must not influence other models or survive its reset.
+  const cli = makeReadBalanceCache({ a: { ...fresh, modelId: "opus", resetAt: now / 1000 + 1 } });
+  assert.equal(cli(["a"], now, "opus").get("a").score, 70);
+  assert.equal(cli(["a"], now, "fable"), undefined);
+  assert.equal(cli(["a"], now + 1000, "opus"), undefined);
   // A reading from the future (a clock that moved back) is not trusted.
   assert.equal(makeReadBalanceCache({ a: { ...fresh, at: now + 1 } })(["a"], now), undefined);
 }

@@ -45,8 +45,10 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "fs";
+import { createHash } from "crypto";
 import { homedir } from "os";
 import lockfile from "proper-lockfile";
+import { readClaudeUsage } from "../lib/claude-usage.ts";
 import { decodeShareText, encodeShareFrames, encodeShareText, ShareFrameCollector, validateBundle, type ShareBundle, type SharedAccount } from "../lib/share.ts";
 import { configuredModelOverride, matchesCatalogModel, mergeCatalog, minimaxBase, minimaxChoiceRank, ordinaryModelChoices, type CatalogEntry } from "../lib/model-choices.ts";
 import { dirname, isAbsolute, join } from "path";
@@ -147,19 +149,75 @@ interface AuthEventLike {
 	expiresInSeconds?: number;
 }
 
-const builtinOAuthFlows = new Map<string, BuiltinOAuthFlow>();
+type OAuthProviderLookup = {
+	getProvider?(providerId: string): { auth?: { oauth?: unknown } } | undefined;
+	getRegisteredProviderConfig?(providerId: string): { oauth?: unknown } | undefined;
+	getRegisteredNativeProvider?(providerId: string): { auth?: { oauth?: unknown } } | undefined;
+};
 
-function getBuiltinOAuthFlow(providerId: string): BuiltinOAuthFlow {
+const builtinOAuthFlows = new Map<string, BuiltinOAuthFlow>();
+let liveModelRegistry: OAuthProviderLookup | undefined;
+let runtimeOAuthCatalogPromise: Promise<OAuthProviderLookup | undefined> | undefined;
+
+function isBuiltinOAuthFlow(flow: unknown): flow is BuiltinOAuthFlow {
+	return !!flow
+		&& typeof (flow as BuiltinOAuthFlow).login === "function"
+		&& typeof (flow as BuiltinOAuthFlow).refresh === "function";
+}
+
+function findCatalogOAuthFlow(providerId: string): BuiltinOAuthFlow | undefined {
 	const cached = builtinOAuthFlows.get(providerId);
 	if (cached) return cached;
-	const flow = builtinProviders().find((p) => p.id === providerId)?.auth?.oauth as
-		| BuiltinOAuthFlow
-		| undefined;
-	if (!flow || typeof flow.login !== "function" || typeof flow.refresh !== "function") {
-		throw new Error(`No built-in OAuth flow available for provider "${providerId}"`);
+	const builtinFlow = builtinProviders().find((p) => p.id === providerId)?.auth?.oauth;
+	if (isBuiltinOAuthFlow(builtinFlow)) {
+		builtinOAuthFlows.set(providerId, builtinFlow);
+		return builtinFlow;
 	}
-	builtinOAuthFlows.set(providerId, flow);
-	return flow;
+	// Providers like `google-ai-ultra` require pi's own Google OAuth client and
+	// are registered on ModelRuntime rather than returned by `builtinProviders()`.
+	if (
+		!liveModelRegistry?.getRegisteredProviderConfig?.(providerId)?.oauth &&
+		!liveModelRegistry?.getRegisteredNativeProvider?.(providerId)?.auth?.oauth
+	) {
+		const runtimeFlow = liveModelRegistry?.getProvider?.(providerId)?.auth?.oauth;
+		if (isBuiltinOAuthFlow(runtimeFlow)) {
+			builtinOAuthFlows.set(providerId, runtimeFlow);
+			return runtimeFlow;
+		}
+	}
+	return undefined;
+}
+
+function loadRuntimeOAuthCatalog(): Promise<OAuthProviderLookup | undefined> {
+	runtimeOAuthCatalogPromise ??= import("@earendil-works/pi-coding-agent")
+		.then((mod) =>
+			typeof mod.ModelRuntime?.create === "function"
+				? mod.ModelRuntime.create({
+						credentials: {
+							read: async () => undefined,
+							list: async () => [],
+							modify: async () => undefined,
+							delete: async () => {},
+						},
+						modelsPath: null,
+						refreshOnCreate: false,
+					})
+				: undefined,
+		)
+		.catch(() => undefined);
+	return runtimeOAuthCatalogPromise;
+}
+
+async function resolveBuiltinOAuthFlow(providerId: string): Promise<BuiltinOAuthFlow> {
+	const syncFlow = findCatalogOAuthFlow(providerId);
+	if (syncFlow) return syncFlow;
+	const runtime = await loadRuntimeOAuthCatalog();
+	const runtimeFlow = runtime?.getProvider?.(providerId)?.auth?.oauth;
+	if (isBuiltinOAuthFlow(runtimeFlow)) {
+		builtinOAuthFlows.set(providerId, runtimeFlow);
+		return runtimeFlow;
+	}
+	throw new Error(`No built-in OAuth flow available for provider "${providerId}"`);
 }
 
 /** Adapt legacy OAuthLoginCallbacks to the new pi-ai AuthInteraction surface. */
@@ -208,18 +266,13 @@ function asOAuthCredential(credentials: OAuthCredentials): OAuthCredentials & { 
 function flowBackedOAuth(
 	providerId: string,
 	name: string,
-	options?: { usesCallbackServer?: boolean },
+	options?: { usesCallbackServer?: boolean; isSubscription?: boolean },
 ): Omit<OAuthProviderInterface, "id"> {
 	// Mirror the built-in flow's subscription flag so extra accounts light up
 	// pi's subscription handling (e.g. the footer indicator via
-	// modelRuntime.isUsingSubscription). Guarded: providers without a flow in
-	// the installed pi-ai version must not break registration.
-	let isSubscription: boolean | undefined;
-	try {
-		isSubscription = getBuiltinOAuthFlow(providerId).isSubscription;
-	} catch {
-		// no built-in flow available; leave the flag unset
-	}
+	// modelRuntime.isUsingSubscription). Providers registered on ModelRuntime
+	// outside builtinProviders() (such as google-ai-ultra) pass options.isSubscription.
+	const isSubscription = findCatalogOAuthFlow(providerId)?.isSubscription ?? options?.isSubscription;
 	return {
 		name,
 		isSubscription,
@@ -230,13 +283,15 @@ function flowBackedOAuth(
 			// legacy extension OAuth adapter does not, so we mint/reuse the same
 			// deviceId pi stores in settings.json and forward it here. Harmless for
 			// flows that ignore it.
-			return getBuiltinOAuthFlow(providerId).login(
+			const flow = await resolveBuiltinOAuthFlow(providerId);
+			return flow.login(
 				toAuthInteraction(callbacks),
 				{ getDeviceId: () => getAgentDeviceId() },
 			);
 		},
 		async refreshToken(credentials: OAuthCredentials, signal?: AbortSignal): Promise<OAuthCredentials> {
-			return getBuiltinOAuthFlow(providerId).refresh(
+			const flow = await resolveBuiltinOAuthFlow(providerId);
+			return flow.refresh(
 				asOAuthCredential(credentials),
 				signal ?? new AbortController().signal,
 			);
@@ -281,6 +336,7 @@ function getGitHubCopilotBaseUrl(token: string | undefined, enterpriseUrl: strin
 interface ProviderTemplate {
 	displayName: string;
 	apiKey?: string;
+	authHeader?: boolean;
 	usesCallbackServer?: boolean;
 	buildOAuth?(index: number): Omit<OAuthProviderInterface, "id">;
 	buildModifyModels?(providerName: string): OAuthProviderInterface["modifyModels"];
@@ -352,10 +408,12 @@ const PROVIDER_TEMPLATES: Record<string, ProviderTemplate> = {
 
 	"google-ai-ultra": {
 		displayName: "Google AI Ultra plan",
+		authHeader: true,
 		usesCallbackServer: true,
 		buildOAuth(index: number) {
 			return flowBackedOAuth("google-ai-ultra", `Google AI Ultra #${index}`, {
 				usesCallbackServer: true,
+				isSubscription: true,
 			});
 		},
 	},
@@ -372,6 +430,18 @@ const PROVIDER_TEMPLATES: Record<string, ProviderTemplate> = {
 };
 
 const SUPPORTED_PROVIDERS = Object.keys(PROVIDER_TEMPLATES);
+
+// These providers belong to pi-claude-code, not our OAuth templates or credential store.
+function claudeCodeModels(ctx: ExtensionContext) {
+	return ctx.modelRegistry.getAvailable().filter((model) =>
+		model.api === "claude-code-stream-json" &&
+		/^claude-code(?:-[a-z0-9][a-z0-9_-]*)?$/.test(model.provider) &&
+		ctx.modelRegistry.isUsingOAuth(model));
+}
+
+function claudeCodeProfiles(ctx: ExtensionContext): string[] {
+	return [...new Set(claudeCodeModels(ctx).map((model) => model.provider))];
+}
 
 // ==========================================================================
 // Built-in quota checking
@@ -489,22 +559,31 @@ function readAuthFile(path = getAuthFilePath()): AuthFile {
 
 /**
  * Run `edit` while holding the same lock pi takes for auth.json, writing the
- * map back only when the edit reports a change.
+ * map back only when the edit reports a change. `lockHeld`: the caller already
+ * holds that lock, and taking it again would wait for itself.
  */
 async function withAuthFile<T>(
 	edit: (stored: AuthFile) => Promise<{ value: T; changed?: boolean }> | { value: T; changed?: boolean },
+	lockHeld = false,
 ): Promise<T> {
 	const path = getAuthFilePath();
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	if (!existsSync(path)) writeFileSync(path, "{}", { mode: 0o600 });
-	const release = await lockfile.lock(path, { realpath: false, retries: { retries: 10, minTimeout: 50 } });
+	const release = lockHeld
+		? undefined
+		: await lockfile.lock(path, { realpath: false, retries: { retries: 10, minTimeout: 50 } });
 	try {
 		const stored = readAuthFile(path);
+		const before = structuredClone(stored);
 		const { value, changed } = await edit(stored);
-		if (changed) writeFileSync(path, JSON.stringify(stored, null, 2), { mode: 0o600 });
+		if (changed) {
+			// A lock can go stale during a slow refresh: put only the changed accounts onto the file as it is now.
+			const edited = Object.entries(stored).filter(([account, entry]) => JSON.stringify(entry) !== JSON.stringify(before[account]));
+			writeFileSync(path, JSON.stringify({ ...readAuthFile(path), ...Object.fromEntries(edited) }, null, 2), { mode: 0o600 });
+		}
 		return value;
 	} finally {
-		await release();
+		await release?.();
 	}
 }
 
@@ -525,6 +604,89 @@ function baseProviderForAccount(account: string): string | undefined {
 }
 
 const refreshesInFlight = new Map<string, Promise<OAuthCredentials>>();
+/** Refreshes pi asked for, apart from the keeper's: a keeper run may be waiting for the lock pi holds meanwhile. */
+const refreshesForPi = new Map<string, Promise<OAuthCredentials>>();
+
+/** The provider refused the refresh token itself; the same token never works again, unlike a timeout or a 5xx. */
+const REFUSED_LOGIN_PATTERN = /invalid_grant|invalid_refresh_token|refresh_token_(?:expired|invalidated|reused)/i;
+
+function isRefusedLogin(error: unknown): boolean {
+	return REFUSED_LOGIN_PATTERN.test(error instanceof Error ? error.message : String(error));
+}
+
+function refreshTokenDigest(refresh: string): string {
+	return createHash("sha256").update(refresh).digest("hex");
+}
+
+/**
+ * Refused logins, as account -> SHA-256 of the refused refresh token. Every pi process reads it, so a dead login
+ * costs one request and one auth.json lock per machine, not one per process and minute. A new login brings
+ * another refresh token, which no longer matches.
+ */
+function getRefusedLoginsPath(): string {
+	return join(getAgentDir(), "multi-pass-refused.json");
+}
+
+function readRefusedLogins(): Record<string, string> {
+	try {
+		const parsed = JSON.parse(readFileSync(getRefusedLoginsPath(), "utf-8"));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+/** Call while holding the auth.json lock: it also keeps two processes from writing this file at once. */
+function rememberRefusedLogin(account: string, refresh: string): void {
+	const path = getRefusedLoginsPath();
+	const temp = `${path}.${process.pid}.tmp`;
+	try {
+		writeFileSync(temp, JSON.stringify({ ...readRefusedLogins(), [account]: refreshTokenDigest(refresh) }, null, 2), { mode: 0o600 });
+		renameSync(temp, path);
+	} catch {
+		// Without the file the next refresh asks the provider again, as before.
+	}
+}
+
+/** The error for an expired login whose refresh token was refused before; undefined when a refresh is worth trying. */
+function knownRefusal(account: string, entry: AuthStorageEntry | undefined): Error | undefined {
+	if (!isOAuthEntry(entry) || entry.expires > Date.now() + AUTH_REFRESH_SKEW_MS) return undefined;
+	if (readRefusedLogins()[account] !== refreshTokenDigest(entry.refresh)) return undefined;
+	return new Error(`Refresh token for ${account} is invalid (invalid_grant on an earlier attempt). Sign in again with /login ${account}.`);
+}
+
+/** Refusals this process already reported, as account -> token digest: one notice per dead login, not one per minute. */
+const reportedRefusals = new Map<string, string>();
+/** Reported before a session could show them: the first keeper run starts while the extension loads. */
+const unshownRefusals = new Set<string>();
+let showRefusedLogin: ((account: string) => void) | undefined;
+
+function flushRefusedLogins(): void {
+	for (const account of unshownRefusals) {
+		if (!showRefusedLogin) return;
+		try {
+			showRefusedLogin(account);
+			unshownRefusals.delete(account);
+		} catch {
+			showRefusedLogin = undefined; // that session is gone; the next session_start shows it
+		}
+	}
+}
+
+function reportRefusedLogin(account: string, refresh: string): void {
+	providersRequiringReauthentication.add(account);
+	const digest = refreshTokenDigest(refresh);
+	if (reportedRefusals.get(account) === digest) return;
+	reportedRefusals.set(account, digest);
+	unshownRefusals.add(account);
+	flushRefusedLogins();
+}
+
+function clearRefusedLogin(account: string): void {
+	if (!reportedRefusals.delete(account)) return;
+	unshownRefusals.delete(account);
+	providersRequiringReauthentication.delete(account);
+}
 
 /**
  * Refresh `account` and store the rotated credential in the same locked
@@ -532,33 +694,56 @@ const refreshesInFlight = new Map<string, Promise<OAuthCredentials>>();
  * moment they answer, so a rotation that is not written costs the login:
  * pi drops it whenever its 15s refresh deadline or its auth.json lock runs
  * out first, which is routine with many concurrent sessions.
+ *
+ * pi calls a provider's refresh while it holds the auth.json lock (`withLockAsync` in its auth storage). `lockHeld` says so: waiting
+ * for the lock there, directly or by joining a keeper run, blocks this pi and every other one until a timeout.
  */
 function keepFreshCredential(
 	account: string,
 	baseProvider: string,
 	hint?: OAuthCredentials,
+	lockHeld = false,
 ): Promise<OAuthCredentials> {
-	const inFlight = refreshesInFlight.get(account);
+	const running = lockHeld ? refreshesForPi : refreshesInFlight;
+	const inFlight = running.get(account);
 	if (inFlight) return inFlight;
 
-	const run = withAuthFile(async (stored) => {
+	// Before taking the lock: every other pi process waits for it.
+	try {
+		const refused = knownRefusal(account, readAuthFile()[account]);
+		if (refused) return Promise.reject(refused);
+	} catch {
+		// unreadable auth.json: the locked read below reports it
+	}
+
+	const run = withAuthFile(async (stored): Promise<{ value: OAuthCredentials; changed?: boolean }> => {
 		const current = stored[account];
 		if (isOAuthEntry(current) && current.expires > Date.now() + AUTH_REFRESH_SKEW_MS) {
 			return { value: current as unknown as OAuthCredentials };
 		}
+		// Another process may have been refused while this one waited for the lock.
+		const refused = knownRefusal(account, current);
+		if (refused) throw refused;
 		const credential = isOAuthEntry(current) ? current : hint;
 		if (!credential || typeof credential.refresh !== "string" || credential.refresh.length === 0) {
 			throw new Error(`No refresh token stored for ${account}`);
 		}
-		const refreshed = await getBuiltinOAuthFlow(baseProvider).refresh(
-			asOAuthCredential(credential as OAuthCredentials),
-			AbortSignal.timeout(TOKEN_REFRESH_TIMEOUT_MS),
-		);
+		let refreshed: OAuthCredentials;
+		try {
+			const flow = await resolveBuiltinOAuthFlow(baseProvider);
+			refreshed = await flow.refresh(
+				asOAuthCredential(credential as OAuthCredentials),
+				AbortSignal.timeout(TOKEN_REFRESH_TIMEOUT_MS),
+			);
+		} catch (error) {
+			if (isOAuthEntry(current) && isRefusedLogin(error)) rememberRefusedLogin(account, current.refresh);
+			throw error;
+		}
 		stored[account] = { ...current, ...refreshed, type: "oauth" };
 		return { value: refreshed, changed: true };
-	}).finally(() => refreshesInFlight.delete(account));
+	}, lockHeld).finally(() => running.delete(account));
 
-	refreshesInFlight.set(account, run);
+	running.set(account, run);
 	return run;
 }
 
@@ -586,10 +771,19 @@ function startTokenKeeper(): void {
 		}
 		for (const [account, credential] of Object.entries(stored)) {
 			if (!isOAuthEntry(credential)) continue;
-			if (credential.expires > Date.now() + TOKEN_KEEPER_LEAD_MS) continue;
+			if (credential.expires > Date.now() + TOKEN_KEEPER_LEAD_MS) {
+				clearRefusedLogin(account);
+				continue;
+			}
 			const baseProvider = baseProviderForAccount(account);
 			if (!baseProvider) continue;
-			await keepFreshCredential(account, baseProvider).catch(() => {});
+			await keepFreshCredential(account, baseProvider).then(
+				() => clearRefusedLogin(account),
+				(error) => {
+					// Anything else (timeout, 5xx, busy lock) is tried again on the next run.
+					if (isRefusedLogin(error)) reportRefusedLogin(account, credential.refresh);
+				},
+			);
 		}
 	};
 
@@ -605,6 +799,8 @@ function stopTokenKeeper(): void {
 }
 
 interface QuotaAccount {
+	claudeUsage?: (signal?: AbortSignal) => Promise<unknown>;
+	modelId?: string;
 	providerName: string;
 	baseProvider: string;
 	displayName: string;
@@ -1142,6 +1338,8 @@ const BALANCE_QUOTA_TTL_MS = 5 * 60_000;
 const BALANCE_QUOTA_TIMEOUT_MS = 4_000;
 
 interface BalanceReading {
+	modelId?: string;
+	resetAt?: number;
 	kind: QuotaStatusKind;
 	/** Percent left in the account's tightest window. */
 	score: number;
@@ -1162,12 +1360,13 @@ function readBalanceCacheFile(): Record<string, BalanceReading> {
 }
 
 /** Readings of every member taken within the TTL, or undefined when any is missing or old. */
-function readBalanceCache(members: string[], now: number): Map<string, BalanceReading> | undefined {
+function readBalanceCache(members: string[], now: number, modelId?: string): Map<string, BalanceReading> | undefined {
 	const stored = readBalanceCacheFile();
 	const readings = new Map<string, BalanceReading>();
 	for (const member of members) {
 		const reading = stored[member];
-		if (!reading || reading.kind === "error" || reading.kind === "missing-auth"
+		if (!reading || reading.modelId !== modelId || (reading.resetAt !== undefined && reading.resetAt <= now / 1000)
+			|| reading.kind === "error" || reading.kind === "missing-auth"
 			|| !Number.isFinite(reading.score) || typeof reading.at !== "number"
 			|| now - reading.at > BALANCE_QUOTA_TTL_MS || reading.at > now) {
 			return undefined;
@@ -1208,8 +1407,10 @@ function pickBalancedMember(current: string, readings: Map<string, { kind: Quota
 async function fetchBalanceReadings(
 	ctx: ExtensionContext,
 	members: string[],
+	claudeModelId?: string,
 ): Promise<Map<string, BalanceReading>> {
 	const accounts: QuotaAccount[] = await Promise.all(members.map(async (providerName) => {
+		if (claudeModelId) return claudeCodeQuotaAccount(ctx, providerName, claudeModelId);
 		// Request-time auth renews an expired token, and an idle account's stored one usually is.
 		const access = await ctx.modelRegistry.getApiKeyForProvider(providerName);
 		const stored = getAuthStorage(ctx).get(providerName);
@@ -1224,7 +1425,11 @@ async function fetchBalanceReadings(
 	const at = Date.now();
 	const readings = new Map(results.map((result) => [
 		result.account.providerName,
-		{ kind: result.kind, score: result.score, at },
+		{
+			kind: result.kind, score: result.score, at, modelId: claudeModelId,
+			resetAt: claudeModelId && result.windows?.length
+				? Math.min(...result.windows.map(w => w.resetAt!)) : undefined,
+		},
 	]));
 	writeBalanceCache(new Map([...readings].filter(([, reading]) =>
 		reading.kind !== "error" && reading.kind !== "missing-auth")));
@@ -1446,7 +1651,7 @@ async function resolveGoogleQuotaAccess(
 	if (typeof auth.refresh === "string" && auth.refresh.length > 0) {
 		// pi-ai >= 0.84: use the built-in provider OAuth flow to refresh the
 		// access token instead of the removed refreshGoogleCloudToken helpers.
-		const flow = getBuiltinOAuthFlow(account.baseProvider);
+		const flow = await resolveBuiltinOAuthFlow(account.baseProvider);
 		const credentials = await flow.refresh(
 			asOAuthCredential({
 				access: auth.access ?? "",
@@ -1719,6 +1924,7 @@ function collectQuotaAccounts(ctx: ExtensionContext): QuotaAccount[] {
 	};
 
 	for (const checker of PROVIDER_QUOTA_CHECKERS) {
+		if (checker.baseProvider === "claude-code") continue;
 		if (getAuthStorage(ctx).hasAuth(checker.baseProvider)) {
 			pushAccount(
 				checker.baseProvider,
@@ -2115,8 +2321,48 @@ const openaiQuotaChecker: ProviderQuotaChecker = {
 	},
 };
 
+function claudeCodeQuotaAccount(ctx: ExtensionContext, providerName: string, modelId?: string): QuotaAccount {
+	return {
+		providerName, baseProvider: "claude-code", displayName: providerName, modelId,
+		async claudeUsage(signal) {
+			const auth = await ctx.modelRegistry.getProviderAuth(providerName);
+			return readClaudeUsage(providerName, auth?.env ?? {}, signal);
+		},
+	};
+}
+
+const claudeCodeQuotaChecker: ProviderQuotaChecker = {
+	baseProvider: "claude-code",
+	async check(account, signal) {
+		try {
+			const usage = getRecord(await account.claudeUsage?.(signal));
+			const snapshot = parseAnthropicUsageSnapshot(usage?.rate_limits);
+			// A scoped weekly limit for another model must not steer this request.
+			const model = account.modelId?.toLowerCase().split("-");
+			snapshot.windows = snapshot.windows.filter(w => !model || !w.label.startsWith("7d ")
+				|| model.includes(w.label.slice(3).toLowerCase()));
+			if (!snapshot.windows.some(w => w.label === "5h" || w.label === "7d")
+				|| snapshot.windows.some(w => !w.resetAt || w.resetAt <= Date.now() / 1000)) {
+				throw new Error("Missing or expired usage");
+			}
+			const { kind, score } = classifyAnthropicQuotaKind(snapshot);
+			const details = snapshot.windows.map(w =>
+				`${w.label} ${formatRemainingPercent(w.remainingPercent)} left, resets ${formatResetLong(w.resetAt)}`);
+			return {
+				account, kind, score, summary: details.join(" | "), details,
+				planType: typeof usage?.subscription_type === "string" ? usage.subscription_type : undefined,
+				windows: snapshot.windows, worstRemainingPercent: score,
+			};
+		} catch {
+			// Never surface raw CLI output, environment or credentials.
+			return { account, kind: "error", score: 0, summary: "Claude Code usage unavailable", details: [] };
+		}
+	},
+};
+
 const PROVIDER_QUOTA_CHECKERS: ProviderQuotaChecker[] = [
 	anthropicQuotaChecker,
+	claudeCodeQuotaChecker,
 	codexQuotaChecker,
 	openaiQuotaChecker,
 	googleGeminiCliQuotaChecker,
@@ -2354,6 +2600,11 @@ async function selectQuotaResultCards(
 async function handleSubsLimits(ctx: ExtensionCommandContext): Promise<void> {
 	const allowedProviderNames = normalizeQuotaAllowedProviderNames(ctx.cwd);
 	const accounts = collectQuotaAccounts(ctx);
+	for (const provider of claudeCodeProfiles(ctx)) {
+		if (!allowedProviderNames || allowedProviderNames.includes(provider)) {
+			accounts.push(claudeCodeQuotaAccount(ctx, provider));
+		}
+	}
 	if (accounts.length === 0) {
 		const suffix = allowedProviderNames && allowedProviderNames.length > 0
 			? ` for this project restriction (${allowedProviderNames.join(", ")})`
@@ -2736,13 +2987,14 @@ function getProjectScopedProviderNames(
 		providerNames.push(providerName);
 	};
 
+	const profiles = claudeCodeProfiles(ctx);
 	if (effective.allowedProviderNames && effective.allowedProviderNames.length > 0) {
 		for (const providerName of effective.allowedProviderNames) {
 			const isExtraSubscription = effective.subscriptions.some(
 				(entry) => subProviderName(entry) === providerName,
 			);
 			const isSupportedBaseProvider = SUPPORTED_PROVIDERS.includes(providerName);
-			if (!isExtraSubscription && !isSupportedBaseProvider) continue;
+			if (!isExtraSubscription && !isSupportedBaseProvider && !profiles.includes(providerName)) continue;
 			push(providerName);
 		}
 		return providerNames;
@@ -2753,6 +3005,7 @@ function getProjectScopedProviderNames(
 			push(providerName);
 		}
 	}
+	for (const profile of profiles) push(profile);
 	for (const entry of effective.subscriptions) {
 		push(subProviderName(entry));
 	}
@@ -2772,6 +3025,9 @@ function findSelectableModelForProvider(
 		if (preferred) {
 			return preferred as Model<Api>;
 		}
+	}
+	if (providerName.startsWith("claude-code")) {
+		return claudeCodeModels(ctx).find((model) => model.provider === providerName);
 	}
 	const baseProvider = getBaseProvider(providerName);
 	if (!baseProvider) {
@@ -2916,6 +3172,12 @@ function subModelName(entry: SubEntry, originalName: string): string {
 	return parts.join(" \u00b7 ");
 }
 
+function subscriptionModelCompat(provider: string, compat: Model<Api>["compat"]): Model<Api>["compat"] {
+	return provider === "openai"
+		? { ...compat, supportsMidConvoEffort: false, supportsExplicitPromptCacheMode: false, supportsMaxOutputTokens: false }
+		: compat;
+}
+
 function cloneModels(originalProvider: string, index: number, entry?: SubEntry) {
 	const models = getModels(originalProvider as any) as Model<Api>[];
 	return models.map((m) => ({
@@ -2931,7 +3193,7 @@ function cloneModels(originalProvider: string, index: number, entry?: SubEntry) 
 		contextWindow: m.contextWindow,
 		maxTokens: m.maxTokens,
 		headers: m.headers ? { ...m.headers } : undefined,
-		compat: m.compat,
+		compat: subscriptionModelCompat(originalProvider, m.compat),
 	}));
 }
 
@@ -2975,6 +3237,7 @@ function liveSubscriptionModels(entry: SubEntry, name: string): Model<Api>[] {
 		...model,
 		provider: name,
 		name: subModelName(entry, model.name),
+		compat: subscriptionModelCompat(entry.provider, model.compat),
 	}));
 	mirroredCatalogs.set(name, catalog.map((item, index) => ({ ...item, model: models[index] })));
 	return models;
@@ -3046,7 +3309,7 @@ function registerSub(pi: ExtensionAPI, entry: SubEntry): void {
 		const defaultRefresh = oauth.refreshToken;
 		oauth.refreshToken = (credentials: OAuthCredentials, signal?: AbortSignal) =>
 			isTokenKeeperEnabled()
-				? keepFreshCredential(name, entry.provider, credentials)
+				? keepFreshCredential(name, entry.provider, credentials, true)
 				: defaultRefresh(credentials, signal);
 	}
 	const modifyModels = oauth ? template.buildModifyModels?.(name) : undefined;
@@ -3067,6 +3330,7 @@ function registerSub(pi: ExtensionAPI, entry: SubEntry): void {
 		baseUrl,
 		api: builtinModels[0]?.api,
 		apiKey: template.apiKey,
+		...(template.authHeader !== undefined ? { authHeader: template.authHeader } : {}),
 		oauth: oauth && modifyModels ? { ...oauth, modifyModels } : oauth,
 		models,
 		refreshModels: async () => liveSubscriptionModels(entry, name),
@@ -3099,6 +3363,8 @@ const TERMINAL_OAUTH_REFRESH_PATTERNS = [
 const providersRequiringReauthentication = new Set<string>();
 
 function isRateLimitError(errorMessage: string): boolean {
+	// An overage stop can include "(rate limit status ...)" but must never trigger a retry.
+	if (/Claude Code billing:/i.test(errorMessage)) return false;
 	return RATE_LIMIT_PATTERNS.some((p) => p.test(errorMessage));
 }
 
@@ -3346,6 +3612,7 @@ function summarizeTraceError(errorMessage: string): string {
 }
 
 class PoolManager {
+	claudePlaced = false;
 	private pools: Map<string, PoolConfig> = new Map();
 	private poolStates: Map<string, PoolState> = new Map();
 	/** Map from provider name -> pool name (for quick lookup) */
@@ -3524,6 +3791,8 @@ class PoolManager {
 				candidate,
 				authStorage,
 				this.isMemberExhausted(pool, candidate),
+				ctx,
+				currentModel.id,
 			);
 			if (skip) {
 				skips.push(skip);
@@ -3590,6 +3859,8 @@ class PoolManager {
 					member,
 					authStorage,
 					this.isMemberExhausted(targetPool, member),
+					ctx,
+					entry.model,
 				);
 				if (memberSkip) {
 					skips.push({
@@ -3731,12 +4002,9 @@ class PoolManager {
 
 		if (strategy === "quota-first") {
 			try {
-				const best = await this.getQuotaBestMember(
-					pool,
-					currentModel.provider,
-					getAuthStorage(ctx),
-					cascade.attemptedProviders,
-				);
+				const best = pool.baseProvider === "claude-code"
+					? pickBalancedMember("", await fetchBalanceReadings(ctx, poolCandidates.map(c => c.provider), currentModel.id))
+					: await this.getQuotaBestMember(pool, currentModel.provider, getAuthStorage(ctx), cascade.attemptedProviders);
 				if (best) {
 					const bestIdx = plan.candidates.findIndex(
 						(c) => c.provider === best && c.source === "pool",
@@ -4070,39 +4338,11 @@ function getSwitchableProviderOptions(
 			"base provider",
 		);
 	}
+	for (const profile of claudeCodeProfiles(ctx)) push(profile, profile, "managed by Claude Code");
 	for (const entry of allSubs) {
 		push(subProviderName(entry), subDisplayName(entry), "extra subscription");
 	}
 	return options;
-}
-
-function resolveSwitchTargetModel(
-	ctx: ExtensionContext | ExtensionCommandContext,
-	providerName: string,
-	preferredModelId?: string,
-): Model<Api> | undefined {
-	if (!getAuthStorage(ctx).hasAuth(providerName)) {
-		return undefined;
-	}
-	if (preferredModelId) {
-		const preferred = ctx.modelRegistry.find(providerName, preferredModelId);
-		if (preferred) {
-			return preferred as Model<Api>;
-		}
-	}
-	const baseProvider = getBaseProvider(providerName);
-	if (!baseProvider) {
-		return undefined;
-	}
-	for (const baseModel of minimaxBase(providerName)
-		? providerModelChoices(ctx, providerName)
-		: getModels(baseProvider as any) as Model<Api>[]) {
-		const candidate = ctx.modelRegistry.find(providerName, baseModel.id);
-		if (candidate) {
-			return candidate as Model<Api>;
-		}
-	}
-	return undefined;
 }
 
 interface ModelPickerItem {
@@ -4326,6 +4566,7 @@ async function handleSubsModel(
 async function handleSubsSwitch(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
+	poolManager: PoolManager,
 	requestedProviderName?: string,
 ): Promise<void> {
 	const options = getSwitchableProviderOptions(ctx);
@@ -4361,12 +4602,13 @@ async function handleSubsSwitch(
 		return;
 	}
 
-	const nextModel = resolveSwitchTargetModel(ctx, selected.providerName, ctx.model?.id);
+	const nextModel = findSelectableModelForProvider(ctx, selected.providerName, ctx.model?.id);
 	if (!nextModel) {
 		ctx.ui.notify(`No selectable models found for ${selected.label}.`, "error");
 		return;
 	}
 	if (ctx.model?.provider === nextModel.provider && ctx.model?.id === nextModel.id) {
+		if (nextModel.api === "claude-code-stream-json") poolManager.claudePlaced = true;
 		ctx.ui.notify(`Already using ${selected.label} (${nextModel.id}).`, "info");
 		return;
 	}
@@ -4376,6 +4618,7 @@ async function handleSubsSwitch(
 		ctx.ui.notify(`Failed to switch to ${selected.label}.`, "error");
 		return;
 	}
+	if (nextModel.api === "claude-code-stream-json") poolManager.claudePlaced = true;
 	ctx.ui.notify(`Switched to ${selected.label} (${nextModel.id}).`, "info");
 }
 
@@ -4769,7 +5012,20 @@ async function handleSubsList(
 			};
 		});
 
-		if (all.length === 0 && builtinItems.length === 0) {
+		const allowed = normalizeSwitchAllowedProviderNames(ctx.cwd);
+		const profileItems: SubsDashboardItem[] = claudeCodeProfiles(ctx)
+			.filter((provider) => !allowed || allowed.includes(provider))
+			.map((provider) => ({
+				value: provider,
+				glyph: "\u25cf",
+				name: provider,
+				statusColor: "success",
+				statusGlyph: "\u25cf",
+				detail: "managed by Claude Code",
+				active: ctx.model?.provider === provider,
+			}));
+
+		if (all.length === 0 && builtinItems.length === 0 && profileItems.length === 0) {
 			ctx.ui.notify("No extra subscriptions configured. Use /subs add to create one.", "info");
 			return;
 		}
@@ -4799,6 +5055,7 @@ async function handleSubsList(
 			ctx,
 			[
 				{ heading: "built-in", items: builtinItems },
+				{ heading: "Claude Code", items: profileItems },
 				{ heading: "multi-pass", items: subItems },
 			],
 			preferredProviderName,
@@ -4806,6 +5063,9 @@ async function handleSubsList(
 		if (!selectedProviderName) return;
 
 		preferredProviderName = selectedProviderName;
+		if (profileItems.some((item) => item.value === selectedProviderName)) {
+			return handleSubsSwitch(pi, ctx, poolManager, selectedProviderName);
+		}
 		if (selectedProviderName.startsWith("builtin:")) {
 			await showBuiltinProviderInfo(ctx, selectedProviderName.slice("builtin:".length));
 			continue;
@@ -5074,9 +5334,11 @@ async function handleSubsStatus(ctx: ExtensionCommandContext): Promise<void> {
 
 /** Get all provider names that belong to a base provider type (including the original) */
 function getAllProvidersForBase(
+	ctx: ExtensionContext,
 	baseProvider: string,
 	allSubs: SubEntry[],
 ): string[] {
+	if (baseProvider === "claude-code") return claudeCodeProfiles(ctx);
 	const providers = [baseProvider]; // original
 	for (const entry of allSubs) {
 		if (entry.provider === baseProvider) {
@@ -5282,7 +5544,7 @@ async function editPoolMembers(
 ): Promise<void> {
 	const envEntries = parseEnvConfig();
 	const allSubs = normalizeEntries(mergeConfigs(config, envEntries));
-	const availableProviders = getAllProvidersForBase(pool.baseProvider, allSubs);
+	const availableProviders = getAllProvidersForBase(ctx, pool.baseProvider, allSubs);
 	const selectedMembers = [...pool.members];
 
 	while (true) {
@@ -5375,6 +5637,7 @@ async function promptForPoolDefinition(
 		return `${p} -- ${t.displayName}`;
 	});
 
+	if (claudeCodeProfiles(ctx).length) providerLabels.push("claude-code -- Claude Code (CLI profiles)");
 	const selectedProvider = await ctx.ui.select("Pool base provider", providerLabels);
 	if (!selectedProvider) return undefined;
 	const baseProvider = selectedProvider.split(" -- ")[0];
@@ -5382,7 +5645,7 @@ async function promptForPoolDefinition(
 	const poolName = await ctx.ui.input("Pool name", `e.g. ${baseProvider}-pool`);
 	if (!poolName?.trim()) return undefined;
 
-	const allProviders = getAllProvidersForBase(baseProvider, allSubs);
+	const allProviders = getAllProvidersForBase(ctx, baseProvider, allSubs);
 	const authedProviders = allProviders.filter((p) =>
 		getAuthStorage(ctx).hasAuth(p),
 	);
@@ -5568,6 +5831,12 @@ async function createAndPersistPool(
 }
 
 function getModelsForPool(pool: PoolConfig, ctx?: ExtensionContext | ExtensionCommandContext): string[] {
+	if (pool.baseProvider === "claude-code") {
+		if (!ctx) return [];
+		return [...new Set(claudeCodeModels(ctx)
+			.filter((model) => pool.members.includes(model.provider))
+			.map((model) => model.id))];
+	}
 	// Prefer Pi's live model registry when a context is available so pools pick up
 	// providers/models that Pi knows about but the static pi-ai catalog does not
 	// (e.g. kimi-coding/k3.1-pro). The static catalog is kept as a fallback for
@@ -6217,6 +6486,8 @@ function classifyPoolMemberSkip(
 	provider: string,
 	authStorage: { hasAuth(provider: string): boolean },
 	exhausted: boolean,
+	ctx: ExtensionContext | undefined,
+	modelId: string,
 ): FailoverSkip | null {
 	if (!authStorage.hasAuth(provider)) {
 		return {
@@ -6232,6 +6503,15 @@ function classifyPoolMemberSkip(
 			poolName,
 			reason: "exhausted",
 			detail: `${provider} skipped (cooldown active)`,
+		};
+	}
+	if (ctx && provider.startsWith("claude-code") &&
+		!claudeCodeModels(ctx).some((model) => model.provider === provider && model.id === modelId)) {
+		return {
+			type: "pool-member",
+			poolName,
+			reason: "unavailable-model",
+			detail: `${provider} skipped (model ${modelId} unavailable)`,
 		};
 	}
 	return null;
@@ -6656,6 +6936,7 @@ async function handlePoolProject(
 			...SUPPORTED_PROVIDERS.filter((p) =>
 				getAuthStorage(ctx).hasAuth(p),
 			),
+			...claudeCodeProfiles(ctx),
 			...allSubs.map((s) => subProviderName(s)),
 		];
 
@@ -7059,7 +7340,7 @@ async function handleSubsMenu(
 		{ value: "switch", label: "switch", description: "Switch to a different subscription/provider now" },
 		{ value: "model", label: "model", description: "Pick a model with pretty subscription labels (replaces /model)" },
 		{ value: "status", label: "status", description: "Show auth status and token info" },
-		{ value: "limits", label: "limits", description: "Check built-in quota support (Anthropic + Codex + Google)" },
+		{ value: "limits", label: "limits", description: "Check limits (Claude Code, Anthropic, Codex, Google)" },
 		{ value: "share", label: "share", description: "Export one OAuth account as offline QR frames (experimental)" },
 		{ value: "receive", label: "receive", description: "Import offline QR frames from another pi" },
 		{ value: "statusbar", label: "statusbar", description: "Toggle omarchy-style footer status bar" },
@@ -7097,7 +7378,7 @@ async function handleSubsMenu(
 				await handleSubsLogout(ctx);
 				break;
 			case "switch":
-				await handleSubsSwitch(pi, ctx);
+				await handleSubsSwitch(pi, ctx, poolManager);
 				break;
 			case "model":
 				await handleSubsModel(pi, ctx);
@@ -7163,6 +7444,9 @@ async function handlePresetCreate(
 	const allProviders: string[] = [];
 	for (const provider of builtinProviders()) {
 		allProviders.push(provider.id);
+	}
+	if (!allProviders.includes("google-ai-ultra") && ctx.modelRegistry.getProvider?.("google-ai-ultra")) {
+		allProviders.push("google-ai-ultra");
 	}
 	for (const entry of allSubs) {
 		allProviders.push(subProviderName(entry));
@@ -7873,9 +8157,12 @@ export default function multiSub(pi: ExtensionAPI) {
 		if (!pool?.enabled || pool.strategy !== "quota-first") return undefined;
 		if (!PROVIDER_QUOTA_CHECKERS.some((checker) => checker.baseProvider === pool.baseProvider)) return undefined;
 		const allowed = loadEffectiveConfig(ctx.cwd).allowedProviderNames;
+		const eligible = pool.baseProvider === "claude-code"
+			? new Set(claudeCodeModels(ctx).filter(m => m.id === ctx.model?.id).map(m => m.provider))
+			: undefined;
 		const members = poolManager
 			.getAvailableMembers(pool, getAuthStorage(ctx))
-			.filter((member) => !allowed || allowed.includes(member));
+			.filter(member => (!allowed || allowed.includes(member)) && (!eligible || eligible.has(member)));
 		if (members.length < 2 || !members.includes(ctx.model.provider)) return undefined;
 		return { pool, members };
 	};
@@ -7884,16 +8171,24 @@ export default function multiSub(pi: ExtensionAPI) {
 		const from = ctx.model?.provider;
 		const candidates = balanceCandidates(ctx);
 		if (!from || !candidates) return undefined;
-		const readings = readBalanceCache(candidates.members, Date.now())
-			?? await fetchBalanceReadings(ctx, candidates.members);
+		const modelId = candidates.pool.baseProvider === "claude-code" ? ctx.model?.id : undefined;
+		const readings = readBalanceCache(candidates.members, Date.now(), modelId)
+			?? await fetchBalanceReadings(ctx, candidates.members, modelId);
 		return { from, to: pickBalancedMember(from, readings) };
 	};
 
 	let pendingBalance: Promise<{ from: string; to: string } | undefined> | undefined;
 
 	const switchToBalancedMember = async (ctx: ExtensionContext): Promise<void> => {
-		const balance = pendingBalance;
+		let balance = pendingBalance;
 		pendingBalance = undefined;
+		if (ctx.model?.api === "claude-code-stream-json") {
+			if (poolManager.claudePlaced) return;
+			poolManager.claudePlaced = true;
+			// A session may start on Codex and enter this pool much later.
+			balance = readBalancedMember(ctx).catch(() => undefined);
+		}
+		const modelId = ctx.model?.id;
 		if (!balance) return;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const pick = await Promise.race([
@@ -7904,7 +8199,7 @@ export default function multiSub(pi: ExtensionAPI) {
 		]);
 		clearTimeout(timer);
 		// Someone chose another model since the reading began; their choice stands.
-		if (!pick || pick.to === pick.from || !ctx.model || ctx.model.provider !== pick.from) return;
+		if (!pick || pick.to === pick.from || !ctx.model || ctx.model.provider !== pick.from || ctx.model.id !== modelId) return;
 		// Checked again because the config may have changed while usage was read.
 		const candidates = balanceCandidates(ctx);
 		if (!candidates?.members.includes(pick.to)) return;
@@ -7921,8 +8216,17 @@ export default function multiSub(pi: ExtensionAPI) {
 
 	// On session start, reload pools with project-level config
 	pi.on("session_start", async (_event, ctx) => {
+		liveModelRegistry = ctx.modelRegistry;
 		const effective = loadEffectiveConfig(ctx.cwd);
 		poolManager.loadPools(effective.pools);
+
+		showRefusedLogin = ctx.hasUI
+			? (account) => ctx.ui.notify(
+				`${getProviderDisplayName(account, effective.subscriptions)}: the sign-in is no longer valid. Run /login ${account} to sign in again.`,
+				"warning",
+			)
+			: undefined;
+		flushRefusedLogins();
 
 		const statusParts: string[] = [];
 		const enabledChains = effective.chains.filter((chain) => chain.enabled);
@@ -7954,9 +8258,12 @@ export default function multiSub(pi: ExtensionAPI) {
 
 		await enforceProjectRestriction(ctx, "session");
 
-		// Only a conversation without messages balances: resumed and forked ones keep their model.
+		// A prior Claude Code response on this branch pins the account even after a resume.
 		const fresh = !ctx.sessionManager.getEntries().some((entry) => entry.type === "message");
-		pendingBalance = fresh ? readBalancedMember(ctx).catch(() => undefined) : undefined;
+		poolManager.claudePlaced = !fresh && ctx.sessionManager.getBranch().some(entry =>
+			entry.type === "message" && entry.message.role === "assistant" && entry.message.api === "claude-code-stream-json");
+		pendingBalance = fresh && ctx.model?.api !== "claude-code-stream-json"
+			? readBalancedMember(ctx).catch(() => undefined) : undefined;
 	});
 
 	pi.on("model_select", async (_event, ctx) => {
@@ -8074,7 +8381,7 @@ export default function multiSub(pi: ExtensionAPI) {
 				case "logout":
 					return handleSubsLogout(ctx);
 				case "switch":
-					return handleSubsSwitch(pi, ctx, rest || undefined);
+					return handleSubsSwitch(pi, ctx, poolManager, rest || undefined);
 				case "model":
 				case "m":
 					return handleSubsModel(pi, ctx, rest || undefined);
