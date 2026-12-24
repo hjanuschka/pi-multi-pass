@@ -46,9 +46,10 @@ import {
 	writeFileSync,
 } from "fs";
 import { createHash } from "crypto";
-import { homedir } from "os";
+import { spawn } from "node:child_process";
+import { homedir, tmpdir } from "os";
 import lockfile from "proper-lockfile";
-import { readClaudeUsage } from "../lib/claude-usage.ts";
+import { claudeEnvironment, readClaudeUsage } from "../lib/claude-usage.ts";
 import { decodeShareText, encodeShareFrames, encodeShareText, ShareFrameCollector, validateBundle, type ShareBundle, type SharedAccount } from "../lib/share.ts";
 import { configuredModelOverride, matchesCatalogModel, mergeCatalog, minimaxBase, minimaxChoiceRank, ordinaryModelChoices, type CatalogEntry } from "../lib/model-choices.ts";
 import { dirname, isAbsolute, join } from "path";
@@ -1376,10 +1377,13 @@ function readBalanceCache(members: string[], now: number, modelId?: string): Map
 	return readings;
 }
 
-function writeBalanceCache(readings: Map<string, BalanceReading>): void {
+function writeBalanceCache(readings: ReadonlyMap<string, BalanceReading | undefined>): void {
 	const path = balanceCachePath();
 	const stored = readBalanceCacheFile();
-	for (const [member, reading] of readings) stored[member] = reading;
+	for (const [member, reading] of readings) {
+		if (reading) stored[member] = reading;
+		else delete stored[member];
+	}
 	const temporaryPath = `${path}.tmp-${process.pid}-${Date.now()}`;
 	try {
 		writeFileSync(temporaryPath, JSON.stringify({ readings: stored }), { mode: 0o600 });
@@ -5076,6 +5080,86 @@ async function handleSubsList(
 	}
 }
 
+// getAvailable() omits signed-out profiles, and a profile need not belong to a pool.
+function registeredClaudeProfiles(ctx: ExtensionContext): string[] {
+	const allowed = normalizeSwitchAllowedProviderNames(ctx.cwd);
+	return (ctx.modelRegistry.getRegisteredProviderIds?.() ?? []).filter(id =>
+		/^claude-code(?:-[a-z0-9][a-z0-9_-]*)?$/.test(id) &&
+		(!allowed || allowed.includes(id)) &&
+		ctx.modelRegistry.getRegisteredNativeProvider?.(id)?.baseUrl === "process://claude-code");
+}
+
+function claudeProfileItem(provider: string) {
+	return { value: provider, label: provider, description: "managed by Claude Code CLI" };
+}
+
+function claudeSetup(ctx: ExtensionCommandContext) {
+	ctx.ui.notify("Add or remove profiles in pi-claude-code (claude-code.json or PI_CLAUDE_CODE_PROFILES), then /reload. Use /subs login to sign in. Multi-pass does not edit CLI directories.", "info");
+}
+
+async function handleClaudeAuth(ctx: ExtensionCommandContext, action: "login" | "logout", name: string) {
+	const profiles = registeredClaudeProfiles(ctx);
+	const provider = /^claude-code(?:-|$)/.test(name) ? name : `claude-code-${name}`;
+	if (!profiles.includes(provider)) return ctx.ui.notify("No matching Claude Code profile in this project.", "warning");
+	if (ctx.mode !== "tui" || !ctx.isIdle()) {
+		return ctx.ui.notify("Claude Code authentication requires an idle interactive Pi session.", "warning");
+	}
+	const auth = await ctx.modelRegistry.getProviderAuth(provider).catch(() => undefined);
+	if (auth?.auth.apiKey !== "external-process") {
+		return ctx.ui.notify(`Cannot resolve the Claude Code CLI for ${provider}.`, "error");
+	}
+	let env: NodeJS.ProcessEnv;
+	try {
+		env = claudeEnvironment(provider, auth.env ?? {});
+	} catch {
+		return ctx.ui.notify(`Missing Claude Code profile directory for ${provider}.`, "error");
+	}
+	if (env.CLAUDE_CONFIG_DIR && !isAbsolute(env.CLAUDE_CONFIG_DIR)) {
+		return ctx.ui.notify("Claude Code authentication requires an absolute configuration directory.", "error");
+	}
+	if (env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_BASE_URL) {
+		return ctx.ui.notify("Unset conflicting Claude authentication or endpoint overrides first.", "warning");
+	}
+	if (action === "logout" && !await ctx.ui.confirm(`Log out of ${provider}?`,
+		"This also signs out other Claude Code sessions using this configuration directory.")) return;
+
+	const args = action === "login" ? ["auth", "login", "--claudeai"] : ["auth", "logout"];
+	const code = await ctx.ui.custom<number | null>(async (tui, _theme, _keys, done) => {
+		// Ctrl+C should cancel the CLI, not the Pi session sharing its terminal.
+		const ignore = () => {};
+		tui.stop();
+		process.on("SIGINT", ignore);
+		let status: number | null;
+		try {
+			status = await new Promise<number | null>((resolve) => {
+				const child = spawn(env.PI_CLAUDE_CODE_COMMAND || "claude", args, { cwd: tmpdir(), env, stdio: "inherit" });
+				child.once("error", () => resolve(-1));
+				child.once("close", resolve);
+			});
+		} catch {
+			status = -1;
+		} finally {
+			process.off("SIGINT", ignore);
+			tui.start();
+			tui.requestRender(true);
+		}
+		done(status);
+		return new Container();
+	});
+	if (code === -1) return ctx.ui.notify("Could not start the Claude Code CLI.", "error");
+	if (code !== 0) return ctx.ui.notify(`Claude Code ${action} cancelled or failed for ${provider}.`, "warning");
+
+	writeBalanceCache(new Map([[provider, undefined]]));
+	const result = await ctx.modelRegistry.refresh({
+		providers: [provider], ...(action === "login" ? { force: true } : { allowNetwork: false }),
+	}).catch(() => undefined);
+	if (!result || result.aborted || result.errors.has(provider) ||
+		(action === "login" ? !claudeCodeProfiles(ctx).includes(provider) : getAuthStorage(ctx).hasAuth(provider))) {
+		return ctx.ui.notify(`Could not verify ${provider} after ${action}. Check Claude Code and /reload.`, "warning");
+	}
+	ctx.ui.notify(action === "login" ? `Signed in to ${provider}. Verify the workspace before sending prompts.` : `Signed out of ${provider}.`, "info");
+}
+
 async function handleSubsAdd(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
 	const providerItems: SelectItem[] = SUPPORTED_PROVIDERS.map((provider) => ({
 		value: provider,
@@ -5083,6 +5167,7 @@ async function handleSubsAdd(pi: ExtensionAPI, ctx: ExtensionCommandContext): Pr
 		description: PROVIDER_TEMPLATES[provider]?.displayName,
 	}));
 
+	providerItems.push({ value: "claude-code", label: "claude-code", description: "Profile setup instructions (external)" });
 	const provider = await showWrappedSelect(ctx, {
 		title: "Select provider to add",
 		items: providerItems,
@@ -5090,6 +5175,7 @@ async function handleSubsAdd(pi: ExtensionAPI, ctx: ExtensionCommandContext): Pr
 		cancelHint: "close",
 	});
 	if (!provider) return;
+	if (provider === "claude-code") return claudeSetup(ctx);
 
 	if (!PROVIDER_TEMPLATES[provider]) {
 		ctx.ui.notify(`Unknown provider: ${provider}`, "error");
@@ -5140,14 +5226,16 @@ async function handleSubsRemove(
 	poolManager: PoolManager,
 ): Promise<void> {
 	const config = loadGlobalConfig();
+	const profiles = registeredClaudeProfiles(ctx);
 	if (config.subscriptions.length === 0) {
+		if (profiles.length) return claudeSetup(ctx);
 		ctx.ui.notify("No saved subscriptions to remove.", "info");
 		return;
 	}
 
 	const selectedProviderName = await showWrappedSelect(ctx, {
 		title: "Remove subscription",
-		subtitle: "Select a saved subscription to remove.",
+		subtitle: "Select a saved subscription to remove. External profiles show setup instructions.",
 		initialValue: ctx.model?.provider,
 		items: config.subscriptions.map((entry) => ({
 			value: subProviderName(entry),
@@ -5155,11 +5243,12 @@ async function handleSubsRemove(
 			description: getAuthStorage(ctx).hasAuth(subProviderName(entry))
 				? "logged in"
 				: "not logged in",
-		})),
+		})).concat(profiles.map(claudeProfileItem)),
 		confirmHint: "remove",
 		cancelHint: "back",
 	});
 	if (!selectedProviderName) return;
+	if (profiles.includes(selectedProviderName)) return claudeSetup(ctx);
 
 	const entry = config.subscriptions.find(
 		(candidate) => subProviderName(candidate) === selectedProviderName,
@@ -5179,7 +5268,8 @@ async function handleSubsLogin(ctx: ExtensionCommandContext): Promise<void> {
 		return !authStorage.hasAuth(name) || authStorage.get(name)?.type === "oauth";
 	});
 
-	if (loginCandidates.length === 0) {
+	const profiles = registeredClaudeProfiles(ctx);
+	if (!loginCandidates.length && !profiles.length) {
 		ctx.ui.notify(
 			all.length === 0
 				? "No subscriptions configured. Use /subs add first."
@@ -5205,11 +5295,12 @@ async function handleSubsLogin(ctx: ExtensionCommandContext): Promise<void> {
 						? "logged in; re-authenticate"
 						: "not logged in",
 			};
-		}),
+		}).concat(profiles.map(claudeProfileItem)),
 		confirmHint: "open",
 		cancelHint: "back",
 	});
 	if (!selectedProviderName) return;
+	if (profiles.includes(selectedProviderName)) return handleClaudeAuth(ctx, "login", selectedProviderName);
 
 	const entry = loginCandidates.find(
 		(candidate) => subProviderName(candidate) === selectedProviderName,
@@ -5241,7 +5332,8 @@ async function handleSubsLogout(ctx: ExtensionCommandContext): Promise<void> {
 		getAuthStorage(ctx).hasAuth(subProviderName(entry)),
 	);
 
-	if (loggedIn.length === 0) {
+	const profiles = registeredClaudeProfiles(ctx).filter(id => getAuthStorage(ctx).hasAuth(id));
+	if (!loggedIn.length && !profiles.length) {
 		ctx.ui.notify("No subscriptions are currently logged in.", "info");
 		return;
 	}
@@ -5254,11 +5346,12 @@ async function handleSubsLogout(ctx: ExtensionCommandContext): Promise<void> {
 			value: subProviderName(entry),
 			label: subDisplayName(entry),
 			description: "logged in",
-		})),
+		})).concat(profiles.map(claudeProfileItem)),
 		confirmHint: "logout",
 		cancelHint: "back",
 	});
 	if (!selectedProviderName) return;
+	if (profiles.includes(selectedProviderName)) return handleClaudeAuth(ctx, "logout", selectedProviderName);
 
 	const entry = loggedIn.find((candidate) => subProviderName(candidate) === selectedProviderName);
 	if (!entry) return;
@@ -5273,7 +5366,8 @@ async function handleSubsStatus(ctx: ExtensionCommandContext): Promise<void> {
 	const envEntries = parseEnvConfig();
 	const all = normalizeEntries(mergeConfigs(config, envEntries));
 
-	if (all.length === 0) {
+	const profiles = registeredClaudeProfiles(ctx);
+	if (!all.length && !profiles.length) {
 		ctx.ui.notify("No extra subscriptions configured.", "info");
 		return;
 	}
@@ -5317,6 +5411,16 @@ async function handleSubsStatus(ctx: ExtensionCommandContext): Promise<void> {
 		lines.push(
 			`${subDisplayName(entry)} | ${status} | ${modelCount} models | ${source}${poolInfo}`,
 		);
+	}
+
+	if (profiles.length) {
+		// Refresh just these providers' CLI auth checks, without fetching model catalogs.
+		const result = await ctx.modelRegistry.refresh({ providers: profiles, allowNetwork: false }).catch(() => undefined);
+		for (const id of profiles) {
+			const status = !result || result.aborted || result.errors.has(id) ? "status unavailable"
+				: getAuthStorage(ctx).hasAuth(id) ? "logged in" : "not logged in or CLI unavailable";
+			lines.push(`${id} | ${status} | Claude Code CLI`);
+		}
 	}
 
 	await showWrappedSelect(ctx, {
@@ -8214,9 +8318,12 @@ export default function multiSub(pi: ExtensionAPI) {
 		}
 	};
 
+	let authProfiles = (): string[] => [];
+
 	// On session start, reload pools with project-level config
 	pi.on("session_start", async (_event, ctx) => {
 		liveModelRegistry = ctx.modelRegistry;
+		authProfiles = () => registeredClaudeProfiles(ctx);
 		const effective = loadEffectiveConfig(ctx.cwd);
 		poolManager.loadPools(effective.pools);
 
@@ -8352,8 +8459,14 @@ export default function multiSub(pi: ExtensionAPI) {
 
 	// Register /subs command
 	pi.registerCommand("subs", {
-		description: "Manage extra OAuth subscriptions",
+		description: "Manage OAuth subscriptions and Claude Code profiles",
 		getArgumentCompletions: (prefix: string) => {
+			const auth = /^(login|logout)\s+(\S*)$/.exec(prefix.toLowerCase());
+			if (auth) {
+				const matches = authProfiles().filter(id =>
+					id.startsWith(auth[2]) || id.slice("claude-code-".length).startsWith(auth[2]));
+				return matches.length ? matches.map(id => ({ value: `${auth[1]} ${id}`, label: id })) : null;
+			}
 			const subcommands = ["list", "add", "remove", "login", "logout", "switch", "model", "status", "limits", "share", "receive", "statusbar", "intercept-model", "keeper"];
 			const filtered = subcommands.filter((s) => s.startsWith(prefix));
 			return filtered.length > 0
@@ -8377,9 +8490,9 @@ export default function multiSub(pi: ExtensionAPI) {
 				case "delete":
 					return handleSubsRemove(pi, ctx, poolManager);
 				case "login":
-					return handleSubsLogin(ctx);
 				case "logout":
-					return handleSubsLogout(ctx);
+					if (rest) return handleClaudeAuth(ctx, subcommand, rest.toLowerCase());
+					return subcommand === "login" ? handleSubsLogin(ctx) : handleSubsLogout(ctx);
 				case "switch":
 					return handleSubsSwitch(pi, ctx, poolManager, rest || undefined);
 				case "model":
