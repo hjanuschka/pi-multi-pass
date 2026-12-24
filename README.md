@@ -436,11 +436,34 @@ With [pi-claude-code](https://github.com/earendil-works/pi-claude-code) installe
 - To opt into failover, choose **Claude Code (CLI profiles)** in `/pool create`. Only group accounts authorized to see the same project: switching in Pi can send conversation history and tool results to the next account.
 - `/subs limits` and `quota-first` use the CLI's experimental `get_usage` control request (tested with Claude Code 2.1.347). This sends no model prompt. Older CLI builds may not support it.
 
-With `quota-first`, select any member's model to enter the pool. At the session's **first Claude Code turn**, even after using a different provider, Multi-pass compares the permitted profiles that offer that model. It maximizes the remaining percentage in the tightest shared or matching model-specific window. Ties keep your selection. If no reading is usable or the four-second wait expires, the selected account stays in place. Successful scores are cached for up to five minutes, not beyond the earliest reset or across model IDs.
+With `quota-first`, select any member's model to enter the pool. At the session's **first Claude Code turn**, even after using a different provider, Multi-pass compares the permitted profiles that offer that model. It starts with the remaining percentage in the tightest shared or matching model-specific window, then adjusts for capacity and recent activity. Ties keep your selection. If no reading is usable or the four-second wait expires, the selected account stays in place. Successful scores are cached for up to five minutes, not beyond the earliest reset or across model IDs.
 
 Use `/subs switch <provider>` to choose an account explicitly instead. Subsequent turns and sessions resumed with Claude Code replies don't rebalance. Rate-limit failover still applies. The first turn can send prior history to the winning account, so restrict projects with `allowedSubs` before using this strategy.
 
 Claude Code handles sign-in and token renewal. Multi-pass does not import, refresh, share or revoke CLI credentials. The bridge reports usage-credit billing errors, and Multi-pass will not retry them on another profile. This is not a spending cap: [Anthropic can bill third-party usage separately](https://support.claude.com/en/articles/13189465), and a charge may already have occurred. Disable usage credits on each account if you want to avoid extra charges.
+
+### One model picker entry per Claude model
+
+On Pi versions with native virtual models, add `virtualModels` to an enabled Claude Code `quota-first` pool in `~/.pi/agent/multi-pass.json` and run `/reload`. Use model IDs from Pi’s Anthropic catalog:
+
+```json
+{
+  "pools": [{
+    "name": "work",
+    "baseProvider": "claude-code",
+    "members": ["claude-code-one", "claude-code-two"],
+    "strategy": "quota-first",
+    "enabled": true,
+    "virtualModels": ["claude-opus-5-5", "claude-sonnet-5"]
+  }]
+}
+```
+
+Put `pool-work/*` instead of individual member patterns in Pi's `enabledModels`. Pi's native scoped picker and cycling show each configured model once. The full catalog still includes the physical providers. Without a preferred account, ties and unavailable readings fall back to the first eligible member. Each request must resolve to an authenticated member with the matching model and project access. Pi records the physical provider on the response and keeps the pool selected across failover.
+
+For initial Claude placement the score is **remaining percentage × relative capacity ÷ (1 + other active sessions)**. The CLI profile's local `.claude.json` can report a user rate-limit tier. Recognized Pro, 5× and 20× hints are relative estimates, not prices or measured weekly budgets. If any candidate with a reading lacks a recognized tier, all get equal capacity. `/pool status` shows tier hints and activity.
+
+Only Pi sessions using the same agent directory contribute to recent activity. Concurrent launches reserve a member under a short lock. Files in `multi-pass-activity/` contain only the provider, PID and timestamp. Long turns refresh their reservation; quiet sessions expire after five minutes. Closing or leaving Claude releases the reservation.
 
 ## Supported providers
 
