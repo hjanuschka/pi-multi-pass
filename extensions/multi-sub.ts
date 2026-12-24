@@ -50,6 +50,7 @@ import { homedir } from "os";
 import lockfile from "proper-lockfile";
 import { readClaudeUsage } from "../lib/claude-usage.ts";
 import { decodeShareText, encodeShareFrames, encodeShareText, ShareFrameCollector, validateBundle, type ShareBundle, type SharedAccount } from "../lib/share.ts";
+import { ClaudeActivity, claudeTier } from "../lib/claude-routing.ts";
 import { configuredModelOverride, matchesCatalogModel, mergeCatalog, minimaxBase, minimaxChoiceRank, ordinaryModelChoices, type CatalogEntry } from "../lib/model-choices.ts";
 import { dirname, isAbsolute, join } from "path";
 import { pathToFileURL } from "url";
@@ -75,7 +76,7 @@ import {
 	getBuiltinModels as getModels,
 } from "@earendil-works/pi-ai/providers/all";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai/oauth";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import {
 	Container,
 	Input,
@@ -2725,6 +2726,8 @@ interface PresetConfig {
 }
 
 interface PoolConfig {
+	/** Expose these Claude model IDs under pool-<name> in Pi's native model picker. */
+	virtualModels?: string[];
 	/** Pool name (user-defined) */
 	name: string;
 	/** Base provider type, e.g. "openai-codex" */
@@ -3612,7 +3615,8 @@ function summarizeTraceError(errorMessage: string): string {
 }
 
 class PoolManager {
-	claudePlaced = false;
+	claudeMember?: string;
+	readonly activity = new ClaudeActivity(join(getAgentDir(), "multi-pass-activity"));
 	private pools: Map<string, PoolConfig> = new Map();
 	private poolStates: Map<string, PoolState> = new Map();
 	/** Map from provider name -> pool name (for quick lookup) */
@@ -4221,7 +4225,11 @@ class PoolManager {
 			return false;
 		}
 
-		const success = await this.pi.setModel(nextModel);
+		const keepVirtual = pool.baseProvider === "claude-code" && ctx.model?.provider === `pool-${pool.name}`
+			&& ctx.model.api === "pi-virtual"
+			&& nextCandidate.source === "pool";
+		const success = keepVirtual || await this.pi.setModel(nextModel);
+		if (success && nextModel.api === "claude-code-stream-json") this.claudeMember = nextModel.provider;
 		if (!success) {
 			ctx.ui.notify(
 				`[pool:${nextCandidate.poolName}] ${nextCandidate.provider} skipped (authentication unavailable during switch); cascade exhausted; no later eligible target`,
@@ -4608,7 +4616,7 @@ async function handleSubsSwitch(
 		return;
 	}
 	if (ctx.model?.provider === nextModel.provider && ctx.model?.id === nextModel.id) {
-		if (nextModel.api === "claude-code-stream-json") poolManager.claudePlaced = true;
+		if (nextModel.api === "claude-code-stream-json") poolManager.claudeMember = nextModel.provider;
 		ctx.ui.notify(`Already using ${selected.label} (${nextModel.id}).`, "info");
 		return;
 	}
@@ -4618,7 +4626,7 @@ async function handleSubsSwitch(
 		ctx.ui.notify(`Failed to switch to ${selected.label}.`, "error");
 		return;
 	}
-	if (nextModel.api === "claude-code-stream-json") poolManager.claudePlaced = true;
+	if (nextModel.api === "claude-code-stream-json") poolManager.claudeMember = nextModel.provider;
 	ctx.ui.notify(`Switched to ${selected.label} (${nextModel.id}).`, "info");
 }
 
@@ -6299,6 +6307,7 @@ function formatPoolStatusLines(
 	pool: PoolConfig,
 	authStorage: { hasAuth(provider: string): boolean },
 	poolManager: Pick<PoolManager, "getAvailableMembers" | "isMemberExhausted">,
+	usage?: Map<string, string>,
 ): string[] {
 	const summary = summarizePoolHealth(pool, authStorage, poolManager);
 	const strategy = pool.strategy || "round-robin";
@@ -6336,26 +6345,38 @@ function formatPoolStatusLines(
 			}
 		}
 
-		lines.push(`  ${member} -- ${status}`);
+		lines.push(`  ${member} -- ${status}${usage?.get(member) ?? ""}`);
 	}
 	return lines;
+}
+
+async function profileTier(ctx: ExtensionContext, provider: string) {
+	try {
+		const auth = await ctx.modelRegistry.getProviderAuth(provider);
+		return claudeTier(auth?.env?.PI_CLAUDE_CODE_CONFIG_DIR);
+	} catch { return undefined; }
 }
 
 async function handlePoolStatus(
 	ctx: ExtensionCommandContext,
 	poolManager: PoolManager,
 ): Promise<void> {
-	const config = loadGlobalConfig();
+	const config = loadEffectiveConfig(ctx.cwd);
 	if (config.pools.length === 0) {
 		ctx.ui.notify("No pools configured.", "info");
 		return;
 	}
 
 	const lines: string[] = [];
+	const counts = poolManager.activity.counts();
+	const usage = new Map<string, string>();
+	for (const member of claudeCodeProfiles(ctx)) {
+		if (!config.pools.some(p => p.baseProvider === "claude-code" && p.members.includes(member))) continue;
+		const tier = await profileTier(ctx, member);
+		usage.set(member, ` · ${tier?.label ?? "unknown tier"} · ${counts.get(member) ?? 0} active`);
+	}
 	for (const pool of config.pools) {
-		lines.push(
-			...formatPoolStatusLines(pool, getAuthStorage(ctx), poolManager),
-		);
+		lines.push(...formatPoolStatusLines(pool, getAuthStorage(ctx), poolManager, usage));
 	}
 
 	await ctx.ui.select("Pool Status", lines);
@@ -8105,6 +8126,75 @@ export default function multiSub(pi: ExtensionAPI) {
 	const poolManager = new PoolManager(pi);
 	poolManager.loadPools(config.pools);
 
+	const virtualPool = (model: Model<Api> | undefined, pools: PoolConfig[]) =>
+		model?.api === "pi-virtual" ? pools.find(pool => pool.enabled && pool.baseProvider === "claude-code"
+			&& pool.strategy === "quota-first" && model.provider === `pool-${pool.name}`
+			&& Array.isArray(pool.virtualModels) && pool.virtualModels.includes(model.id)) : undefined;
+
+	const restoreClaude = (ctx: ExtensionContext) => {
+		const last = ctx.sessionManager.getBranch().findLast(entry =>
+			entry.type === "message" && entry.message.role === "assistant" && entry.message.api === "claude-code-stream-json");
+		poolManager.claudeMember = last?.type === "message" && last.message.role === "assistant"
+			? last.message.provider : undefined;
+		if (virtualPool(ctx.model, loadEffectiveConfig(ctx.cwd).pools)) {
+			ctx.ui.setStatus("multi-pass", poolManager.claudeMember);
+		}
+	};
+
+	const chooseClaude = async (ctx: ExtensionContext, pool: PoolConfig, id: string, preferred?: string, signal?: AbortSignal, direct = false) => {
+		const available = claudeCodeModels(ctx).filter(model => model.id === id);
+		const members = poolManager.getAvailableMembers(pool, getAuthStorage(ctx))
+			.filter(member => available.some(model => model.provider === member));
+		if (!members.length) throw new Error(`No eligible Claude Code account for ${id} in pool ${pool.name}`);
+		const current = preferred && members.includes(preferred) ? preferred : members[0];
+		const pinned = poolManager.claudeMember;
+		if (pinned && members.includes(pinned)) return pinned;
+		if (direct || members.length === 1) return current;
+		const readings = readBalanceCache(members, Date.now(), id)
+			?? await fetchBalanceReadings(ctx, members, id).catch(() => new Map<string, BalanceReading>());
+		const scores = new Map<string, number>();
+		const capacities = new Map<string, number>();
+		await Promise.all(members.map(async member => {
+			const reading = readings.get(member);
+			if (!reading || reading.kind === "error" || reading.kind === "missing-auth") return;
+			scores.set(member, reading.score);
+			const tier = await profileTier(ctx, member);
+			if (tier) capacities.set(member, tier.capacity);
+		}));
+		return poolManager.activity.reserve(current, scores, capacities, signal);
+	};
+
+	for (const pool of config.pools) {
+		if (!pool.enabled || pool.baseProvider !== "claude-code" || pool.strategy !== "quota-first" || !Array.isArray(pool.virtualModels)) continue;
+		for (const model of getModels("anthropic") as Model<Api>[]) {
+			if (!pool.virtualModels.includes(model.id)) continue;
+			pi.registerVirtualModel({
+				provider: `pool-${pool.name}`, id: model.id, name: model.name,
+				thinkingLevels: getSupportedThinkingLevels(model), input: model.input,
+				contextWindow: model.contextWindow, maxTokens: model.maxTokens,
+				async route(request, ctx) {
+					const effective = virtualPool(request.model, loadEffectiveConfig(ctx.cwd).pools);
+					if (!effective) throw new Error(`Pool ${pool.name} is not available in this project`);
+					const direct = request.reason === "direct";
+					const member = await chooseClaude(ctx, effective, model.id, request.previous?.model.provider, request.signal, direct);
+					request.signal?.throwIfAborted();
+					const current = virtualPool(request.model, loadEffectiveConfig(ctx.cwd).pools);
+					const target = claudeCodeModels(ctx).find(m => m.provider === member && m.id === model.id);
+					if (!current?.members.includes(member) || !target) {
+						if (!direct) poolManager.activity.clear();
+						throw new Error("Claude Code pool selection is no longer available");
+					}
+					if (!direct) {
+						poolManager.claudeMember = member;
+						poolManager.activity.start(member);
+						ctx.ui.setStatus("multi-pass", member);
+					}
+					return { model: target, thinkingLevel: request.thinkingLevel };
+				},
+			});
+		}
+	}
+
 	let projectRestrictionSwitchInFlight = false;
 	const enforceProjectRestriction = async (
 		ctx: ExtensionContext | ExtensionCommandContext,
@@ -8116,7 +8206,7 @@ export default function multiSub(pi: ExtensionAPI) {
 		if (!allowedSummary) {
 			return true;
 		}
-		if (ctx.model && effective.allowedProviderNames?.includes(ctx.model.provider)) {
+		if (virtualPool(ctx.model, effective.pools) || (ctx.model && effective.allowedProviderNames?.includes(ctx.model.provider))) {
 			return true;
 		}
 
@@ -8153,16 +8243,11 @@ export default function multiSub(pi: ExtensionAPI) {
 	// the background from session start; the switch itself happens as the first turn starts.
 	const balanceCandidates = (ctx: ExtensionContext): { pool: PoolConfig; members: string[] } | undefined => {
 		if (!ctx.model) return undefined;
-		const pool = poolManager.getPoolForProvider(ctx.model.provider);
+		const { provider } = ctx.model;
+		const pool = loadEffectiveConfig(ctx.cwd).pools.findLast(p => p.enabled && p.members.includes(provider));
 		if (!pool?.enabled || pool.strategy !== "quota-first") return undefined;
 		if (!PROVIDER_QUOTA_CHECKERS.some((checker) => checker.baseProvider === pool.baseProvider)) return undefined;
-		const allowed = loadEffectiveConfig(ctx.cwd).allowedProviderNames;
-		const eligible = pool.baseProvider === "claude-code"
-			? new Set(claudeCodeModels(ctx).filter(m => m.id === ctx.model?.id).map(m => m.provider))
-			: undefined;
-		const members = poolManager
-			.getAvailableMembers(pool, getAuthStorage(ctx))
-			.filter(member => (!allowed || allowed.includes(member)) && (!eligible || eligible.has(member)));
+		const members = poolManager.getAvailableMembers(pool, getAuthStorage(ctx));
 		if (members.length < 2 || !members.includes(ctx.model.provider)) return undefined;
 		return { pool, members };
 	};
@@ -8171,22 +8256,24 @@ export default function multiSub(pi: ExtensionAPI) {
 		const from = ctx.model?.provider;
 		const candidates = balanceCandidates(ctx);
 		if (!from || !candidates) return undefined;
-		const modelId = candidates.pool.baseProvider === "claude-code" ? ctx.model?.id : undefined;
-		const readings = readBalanceCache(candidates.members, Date.now(), modelId)
-			?? await fetchBalanceReadings(ctx, candidates.members, modelId);
+		const readings = readBalanceCache(candidates.members, Date.now())
+			?? await fetchBalanceReadings(ctx, candidates.members);
 		return { from, to: pickBalancedMember(from, readings) };
 	};
 
 	let pendingBalance: Promise<{ from: string; to: string } | undefined> | undefined;
 
 	const switchToBalancedMember = async (ctx: ExtensionContext): Promise<void> => {
+		let timeout: AbortController | undefined;
 		let balance = pendingBalance;
 		pendingBalance = undefined;
 		if (ctx.model?.api === "claude-code-stream-json") {
-			if (poolManager.claudePlaced) return;
-			poolManager.claudePlaced = true;
-			// A session may start on Codex and enter this pool much later.
-			balance = readBalancedMember(ctx).catch(() => undefined);
+			const { provider: from, id } = ctx.model;
+			if (poolManager.claudeMember) return;
+			const pool = balanceCandidates(ctx)?.pool;
+			if (pool?.baseProvider !== "claude-code") return;
+			timeout = new AbortController();
+			balance = chooseClaude(ctx, pool, id, from, timeout.signal).then(to => ({ from, to })).catch(() => undefined);
 		}
 		const modelId = ctx.model?.id;
 		if (!balance) return;
@@ -8194,7 +8281,10 @@ export default function multiSub(pi: ExtensionAPI) {
 		const pick = await Promise.race([
 			balance,
 			new Promise<undefined>((resolve) => {
-				timer = setTimeout(() => resolve(undefined), BALANCE_QUOTA_TIMEOUT_MS);
+				timer = setTimeout(() => {
+					timeout?.abort();
+					resolve(undefined);
+				}, BALANCE_QUOTA_TIMEOUT_MS);
 			}),
 		]);
 		clearTimeout(timer);
@@ -8203,11 +8293,13 @@ export default function multiSub(pi: ExtensionAPI) {
 		// Checked again because the config may have changed while usage was read.
 		const candidates = balanceCandidates(ctx);
 		if (!candidates?.members.includes(pick.to)) return;
-		const next = ctx.modelRegistry.find(pick.to, ctx.model.id);
+		const next = candidates.pool.baseProvider === "claude-code"
+			? claudeCodeModels(ctx).find(model => model.provider === pick.to && model.id === modelId)
+			: ctx.modelRegistry.find(pick.to, ctx.model.id);
 		if (!next) return;
 		try {
 			if (await pi.setModel(next)) {
-				ctx.ui.notify(`[pool:${candidates.pool.name}] starting on ${pick.to}, which has the most quota left`, "info");
+				ctx.ui.notify(`[pool:${candidates.pool.name}] starting on ${pick.to}, selected by quota-first`, "info");
 			}
 		} catch {
 			// The session stays where it started.
@@ -8260,13 +8352,24 @@ export default function multiSub(pi: ExtensionAPI) {
 
 		// A prior Claude Code response on this branch pins the account even after a resume.
 		const fresh = !ctx.sessionManager.getEntries().some((entry) => entry.type === "message");
-		poolManager.claudePlaced = !fresh && ctx.sessionManager.getBranch().some(entry =>
-			entry.type === "message" && entry.message.role === "assistant" && entry.message.api === "claude-code-stream-json");
+		restoreClaude(ctx);
 		pendingBalance = fresh && ctx.model?.api !== "claude-code-stream-json"
 			? readBalancedMember(ctx).catch(() => undefined) : undefined;
 	});
 
-	pi.on("model_select", async (_event, ctx) => {
+	pi.on("session_shutdown", () => poolManager.activity.clear());
+	pi.on("session_tree", (_event, ctx) => {
+		poolManager.activity.clear();
+		restoreClaude(ctx);
+	});
+	pi.on("model_select", async (event, ctx) => {
+		const { pools } = loadEffectiveConfig(ctx.cwd);
+		const pooled = virtualPool(ctx.model, pools);
+		if (pooled) ctx.ui.setStatus("multi-pass", poolManager.claudeMember);
+		else if (virtualPool(event.previousModel, pools)) {
+			ctx.ui.setStatus("multi-pass", undefined);
+		}
+		if (!pooled && ctx.model?.provider !== poolManager.claudeMember) poolManager.activity.clear();
 		await enforceProjectRestriction(ctx, "model");
 	});
 
@@ -8284,6 +8387,10 @@ export default function multiSub(pi: ExtensionAPI) {
 	// Listen for user input to track last prompt
 	pi.on("before_agent_start", async (event, ctx) => {
 		await switchToBalancedMember(ctx);
+		if (ctx.model?.api === "claude-code-stream-json" && poolManager.getPoolForProvider(ctx.model.provider)) {
+			poolManager.claudeMember = ctx.model.provider;
+			poolManager.activity.start(ctx.model.provider);
+		}
 		if (event.messageType !== "user") return;
 		lastUserPrompt = event.prompt;
 		poolManager.startTurn(event.prompt, ctx.model);
@@ -8291,6 +8398,7 @@ export default function multiSub(pi: ExtensionAPI) {
 
 	// Listen for errors to trigger pool rotation
 	pi.on("agent_end", async (event: AgentEndEvent, ctx: ExtensionContext) => {
+		poolManager.activity.finish();
 		if (!event.messages || event.messages.length === 0) return;
 
 		const lastMsg = event.messages[event.messages.length - 1];
@@ -8318,9 +8426,11 @@ export default function multiSub(pi: ExtensionAPI) {
 			);
 		}
 
+		const failedModel = virtualPool(ctx.model, effective.pools) && assistantMsg.api === "claude-code-stream-json"
+			? ctx.modelRegistry.find(assistantMsg.provider, assistantMsg.model) : ctx.model;
 		const rotated = await poolManager.handleError(
 			assistantMsg.errorMessage,
-			ctx.model,
+			failedModel,
 			ctx,
 			lastUserPrompt,
 			normalizeMultiPassConfig({
@@ -8332,9 +8442,7 @@ export default function multiSub(pi: ExtensionAPI) {
 		);
 
 		if (!rotated && isRateLimitError(assistantMsg.errorMessage)) {
-			const pool = ctx.model
-				? poolManager.getPoolForProvider(ctx.model.provider)
-				: undefined;
+			const pool = failedModel ? poolManager.getPoolForProvider(failedModel.provider) : undefined;
 			if (pool) {
 				const available = poolManager.getAvailableMembers(
 					pool,
