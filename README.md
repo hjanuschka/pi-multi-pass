@@ -431,7 +431,9 @@ Presets work with pools: if an entry's provider belongs to a pool, rate-limit fa
 
 With [pi-claude-code](https://github.com/earendil-works/pi-claude-code) installed, Multi-pass discovers available `claude-code` providers that Pi identifies as subscription logins. Named profiles require a version of that extension that registers them. The original, single-login extension exposes only `claude-code`.
 
-- Sign in with the official Claude CLI for each configuration directory. Use the Claude Code extension to register profiles; **do not** add them with `/subs add anthropic`. That creates a separate direct OAuth login.
+- Add or remove profiles in pi-claude-code (`claude-code.json` or `PI_CLAUDE_CODE_PROFILES` for versions with named profiles), then run `/reload`. Multi-pass shows setup guidance in `/subs add` and `/subs remove`, not a second profile store. Adding `anthropic` creates a separate direct OAuth login.
+- In an idle interactive Pi session, use `/subs login` to pick a registered profile, even if signed out or not pooled. `/subs login work` and `/subs login claude-code-work` both run the official `claude auth login --claudeai` in that profile’s configuration directory. Use `claude-code` for the original single-login provider. Check the workspace before sending prompts.
+- `/subs logout` (or `/subs logout work`) asks for confirmation before running `claude auth logout`. This affects **all** Claude Code sessions sharing that directory, not just Pi. Neither command selects a model or deletes a profile. `/subs status` rechecks CLI authentication through the bridge. Project `allowedSubs` applies to these profiles, including completions.
 - Use `/subs list` or `/subs switch claude-code-work` to select an available profile. Use the exact provider IDs in project `allowedSubs` lists.
 - To opt into failover, choose **Claude Code (CLI profiles)** in `/pool create`. Only group accounts authorized to see the same project: switching in Pi can send conversation history and tool results to the next account.
 - `/subs limits` and `quota-first` use the CLI's experimental `get_usage` control request (tested with Claude Code 2.1.347). This sends no model prompt. Older CLI builds may not support it.
@@ -440,7 +442,7 @@ With `quota-first`, select any member's model to enter the pool. At the session'
 
 Use `/subs switch <provider>` to choose an account explicitly instead. Subsequent turns and sessions resumed with Claude Code replies don't rebalance. Rate-limit failover still applies. The first turn can send prior history to the winning account, so restrict projects with `allowedSubs` before using this strategy.
 
-Claude Code handles sign-in and token renewal. Multi-pass does not import, refresh, share or revoke CLI credentials. The bridge reports usage-credit billing errors, and Multi-pass will not retry them on another profile. This is not a spending cap: [Anthropic can bill third-party usage separately](https://support.claude.com/en/articles/13189465), and a charge may already have occurred. Disable usage credits on each account if you want to avoid extra charges.
+Claude Code handles sign-in and token renewal. Multi-pass does not import, refresh, or share CLI credentials. The bridge reports usage-credit billing errors, and Multi-pass will not retry them on another profile. This is not a spending cap: [Anthropic can bill third-party usage separately](https://support.claude.com/en/articles/13189465), and a charge may already have occurred. Disable usage credits on each account if you want to avoid extra charges.
 
 ## Supported providers
 
