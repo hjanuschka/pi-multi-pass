@@ -4990,13 +4990,34 @@ async function showBuiltinProviderInfo(
 	});
 }
 
+/** One section per provider: pi's own login first, then the extra subscriptions by number. */
+function groupByProvider(entries: SubEntry[], items: SubsDashboardItem[]): SubsDashboardSection[] {
+	const byValue = new Map(items.map((item) => [item.value, item]));
+	const providers = new Set([...SUPPORTED_PROVIDERS, ...entries.map((entry) => entry.provider)]);
+	return [...providers].map((provider) => ({
+		heading: PROVIDER_TEMPLATES[provider]?.displayName || provider,
+		items: [
+			`builtin:${provider}`,
+			...entries
+				.filter((entry) => entry.provider === provider)
+				.sort((a, b) => a.index - b.index)
+				.map(subProviderName),
+		].flatMap((value) => byValue.get(value) ?? []),
+	}));
+}
+
 async function handleSubsList(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
 	config: MultiPassConfig,
 	poolManager: PoolManager,
 ): Promise<void> {
-	let preferredProviderName: string | undefined = ctx.model?.provider;
+	const activeProvider = ctx.model?.provider;
+	// Rows of built-in logins are keyed "builtin:<provider>".
+	let preferredProviderName: string | undefined =
+		activeProvider && SUPPORTED_PROVIDERS.includes(activeProvider)
+			? `builtin:${activeProvider}`
+			: activeProvider;
 
 	while (true) {
 		const envEntries = parseEnvConfig();
@@ -5016,10 +5037,11 @@ async function handleSubsList(
 			return {
 				value: `builtin:${provider}`,
 				glyph: STATUS_BAR_GLYPHS[provider] || "\u25cf",
-				name: PROVIDER_TEMPLATES[provider]?.displayName || provider,
+				name: provider,
 				statusColor: "success" as const,
 				statusGlyph: "\u25cf",
 				detail: email || "logged in",
+				meta: "built-in",
 				active: ctx.model?.provider === provider,
 			};
 		});
@@ -5050,7 +5072,7 @@ async function handleSubsList(
 			return {
 				value: name,
 				glyph: STATUS_BAR_GLYPHS[entry.provider] || "\u25cf",
-				name: subDisplayName(entry),
+				name: entry.label ? `${name} \u00b7 ${entry.label}` : name,
 				statusColor: needsReauth ? "warning" as const : loggedIn ? "success" as const : "dim" as const,
 				statusGlyph: needsReauth ? "\u27f3" : loggedIn ? "\u25cf" : "\u25cb",
 				detail: needsReauth
@@ -5066,9 +5088,8 @@ async function handleSubsList(
 		const selectedProviderName = await showSubsDashboard(
 			ctx,
 			[
-				{ heading: "built-in", items: builtinItems },
+				...groupByProvider(all, [...builtinItems, ...subItems]),
 				{ heading: "Claude Code", items: profileItems },
-				{ heading: "multi-pass", items: subItems },
 			],
 			preferredProviderName,
 		);

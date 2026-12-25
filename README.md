@@ -89,7 +89,7 @@ When one account hits a rate limit during an assistant turn, multi-pass automati
 /subs login        Login or re-authenticate a subscription
 /subs logout       Logout from a subscription
 /subs switch       Manually switch to a subscription/provider now
-/subs list         List subscriptions with auth status; select one for quick actions
+/subs list         List accounts by provider with auth status; select one for quick actions
 /subs status       Detailed status (token expiry, pool membership)
 /subs limits       Check quota (Claude Code, Anthropic, Codex, Google)
 /subs share        Show offline QR frames or a full copyable export string (experimental)
