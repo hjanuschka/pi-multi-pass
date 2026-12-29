@@ -29,6 +29,8 @@ pi install git:github.com/hjanuschka/pi-multi-pass
 
 - **Multiple subscriptions**: Add extra OAuth accounts for any provider
 - **Rotation pools**: Group subscriptions and auto-rotate on rate limits
+- **Claude Code pools**: Manage CLI profile sign-in from `/subs`; optionally expose
+  one virtual model per pool model and place sessions by quota, tier and activity
 - **Smart pool strategies**: `round-robin`, `quota-first`, `scheduled` (time windows), `custom` (JS script hook)
 - **Fallback chains**: Define ordered cross-pool/model failover via `/pool chain`
 - **Opt-in routing trace**: Record recent selection, skip, and failover decisions only when requested
@@ -39,7 +41,8 @@ pi install git:github.com/hjanuschka/pi-multi-pass
 - **Smarter retries**: Preserve failover progress across internal replay retries;
   custom-message turns do not set a user prompt for retry
 - **Project affinity**: Restrict which subs/pools/chains are used per project
-- **TUI management**: `/subs`, `/pool`, and `/mp-preset` commands -- no config files needed
+- **TUI management**: `/subs`, `/pool`, and `/mp-preset` commands (virtual
+  Claude Code pools require `virtualModels` in `multi-pass.json`)
 - **Labels**: Tag subscriptions (e.g. "work", "personal")
 - **Live model catalogs**: Subscription providers mirror the base provider's
   merged model catalog (static builtin + pi.dev remote overlay from
@@ -446,7 +449,7 @@ Claude Code handles sign-in and token renewal. Multi-pass does not import, refre
 
 ### One model picker entry per Claude model
 
-On Pi versions with native virtual models, add `virtualModels` to an enabled Claude Code `quota-first` pool in `~/.pi/agent/multi-pass.json` and run `/reload`. Use model IDs from Pi’s Anthropic catalog:
+On Pi versions with native virtual models, add `virtualModels` to an enabled Claude Code `quota-first` pool in `~/.pi/agent/multi-pass.json` and run `/reload`. Use model IDs from Pi's Anthropic catalog:
 
 ```json
 {
